@@ -950,14 +950,14 @@ public actor ShadowSignalStore: ShadowSignalStoring {
 
         let logP = log(clampedP)
         let logQ = log(1.0 - clampedP)
-        let logNFact = Darwin.lgamma(Double(trials + 1))
+        let logNFact = Self.logGamma(Double(trials + 1))
 
         var logTerms: [Double] = []
         logTerms.reserveCapacity(trials - wins + 1)
         var maxLogTerm = -Double.infinity
 
         for k in wins...trials {
-            let logChoose = logNFact - Darwin.lgamma(Double(k + 1)) - Darwin.lgamma(Double(trials - k + 1))
+            let logChoose = logNFact - Self.logGamma(Double(k + 1)) - Self.logGamma(Double(trials - k + 1))
             let term = logChoose + Double(k) * logP + Double(trials - k) * logQ
             logTerms.append(term)
             if term > maxLogTerm { maxLogTerm = term }
@@ -970,5 +970,10 @@ public actor ShadowSignalStore: ShadowSignalStoring {
         let result = exp(maxLogTerm + log(sumExp))
         if !result.isFinite { return 1.0 }
         return max(0.0, min(1.0, result))
+    }
+
+    private static func logGamma(_ x: Double) -> Double {
+        let (value, _): (Double, Int) = Darwin.lgamma(x)
+        return value
     }
 }
