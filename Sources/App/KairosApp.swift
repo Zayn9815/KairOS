@@ -2,8 +2,9 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// Root `@MainActor` dependency container bootstrapping all 4 physically isolated SQLite
-/// WAL pools, persistence actors, protocol diagnostics, and 7-day signing reminders.
+/// Root `@MainActor` dependency container wiring all 4 physically isolated SQLite WAL pools,
+/// passive Quotex bridge/parser/clock/feeds, Layer 0–4 SignalOrchestrator, Strategy Lab,
+/// Anti-Tilt RiskGuards, PiP HUD, Audio/Haptics, Thermal Monitor, Signing Reminders & Backups.
 @MainActor
 @Observable
 public final class KairosAppContainer {
@@ -15,16 +16,27 @@ public final class KairosAppContainer {
     public let demoLedgerStore: LedgerStore<DemoMode>
     public let protocolConfigStore: ProtocolConfigStore
     public let signingReminderScheduler: SigningReminderScheduler
+    public let backupExportService: BackupExportService
+
+    public let frameParser: QuotexFrameParser
+    public let healthMonitor: TelemetryHealthMonitor
+    public let clockSync: ServerClockSync
+    public let socketActor: QuotexSocketActor
+    public let historyPaginator: DeepHistoryPaginator
+    public let externalFeeds: ExternalFeedsClient
+    public let bridgeController: QuotexBridgeController
+
+    public let thermalMonitor: ThermalBudgetMonitor
+    public let audioCoordinator: AudioLifecycleCoordinator
+    public let feedbackEngine: AlertFeedbackEngine
+    public let pipCoordinator: PiPHUDCoordinator
+    public let walkForwardEngine: WalkForwardEngine
+    public let orchestrator: SignalOrchestrator
 
     public var hasAcceptedDisclosure: Bool = false
     public var isBootstrapping: Bool = true
     public var activeProtocolConfig: ProtocolConfig = .default
-    public var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
-    public var observedFrameCount: Int = 0
     public var prunedCandlesOnLaunch: Int = 0
-    public var lastActiveChartURL: URL
-
-    private var thermalObserver: (any NSObjectProtocol)?
 
     public init(paths: RuntimeContainerPaths) throws {
         self.paths = paths
@@ -32,27 +44,73 @@ public final class KairosAppContainer {
         self.pools = openedPools
 
         let marketStore = MarketDataStore(dbPool: openedPools.marketPool)
-        self.marketDataStore = marketStore
-        self.shadowSignalStore = ShadowSignalStore(dbPool: openedPools.shadowPool)
-        self.realLedgerStore = LedgerStore<RealMode>(dbPool: openedPools.ledgerRealPool)
-        self.demoLedgerStore = LedgerStore<DemoMode>(dbPool: openedPools.ledgerDemoPool)
-        self.protocolConfigStore = ProtocolConfigStore(marketDataStore: marketStore)
-        self.signingReminderScheduler = SigningReminderScheduler(marketDataStore: marketStore)
-        self.lastActiveChartURL = ProtocolConfig.default.activeMirrorURL
+        let shadowStore = ShadowSignalStore(dbPool: openedPools.shadowPool)
+        let realLedger = LedgerStore<RealMode>(dbPool: openedPools.ledgerRealPool)
+        let demoLedger = LedgerStore<DemoMode>(dbPool: openedPools.ledgerDemoPool)
+        let cfgStore = ProtocolConfigStore(marketDataStore: marketStore)
+        let signingScheduler = SigningReminderScheduler(marketDataStore: marketStore)
+        let backupSvc = BackupExportService(pools: openedPools, protocolConfigStore: cfgStore)
 
-        self.thermalObserver = NotificationCenter.default.addObserver(
-            forName: ProcessInfo.thermalStateDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.thermalState = ProcessInfo.processInfo.thermalState
-            }
-        }
+        let parser = QuotexFrameParser(config: .default)
+        let health = TelemetryHealthMonitor()
+        let clock = ServerClockSync()
+        let socket = QuotexSocketActor(frameParser: parser)
+        let paginator = DeepHistoryPaginator(marketDataStore: marketStore, socketActor: socket)
+        let feeds = ExternalFeedsClient(paths: paths)
+        let bridge = QuotexBridgeController(
+            initialURL: ProtocolConfig.default.activeMirrorURL,
+            protocolConfigStore: cfgStore,
+            frameParser: parser
+        )
+
+        let thermal = ThermalBudgetMonitor()
+        let audio = AudioLifecycleCoordinator()
+        let feedback = AlertFeedbackEngine()
+        let pip = PiPHUDCoordinator(audioCoordinator: audio)
+        let wfEngine = WalkForwardEngine(databasePools: openedPools)
+
+        let orch = SignalOrchestrator(
+            marketDataStore: marketStore,
+            shadowSignalStore: shadowStore,
+            realLedgerStore: realLedger,
+            demoLedgerStore: demoLedger,
+            protocolConfigStore: cfgStore,
+            bridgeController: bridge,
+            frameParser: parser,
+            socketActor: socket,
+            historyPaginator: paginator,
+            externalFeeds: feeds,
+            healthMonitor: health,
+            clockSync: clock,
+            thermalMonitor: thermal,
+            feedbackEngine: feedback,
+            pipCoordinator: pip
+        )
+
+        self.marketDataStore = marketStore
+        self.shadowSignalStore = shadowStore
+        self.realLedgerStore = realLedger
+        self.demoLedgerStore = demoLedger
+        self.protocolConfigStore = cfgStore
+        self.signingReminderScheduler = signingScheduler
+        self.backupExportService = backupSvc
+
+        self.frameParser = parser
+        self.healthMonitor = health
+        self.clockSync = clock
+        self.socketActor = socket
+        self.historyPaginator = paginator
+        self.externalFeeds = feeds
+        self.bridgeController = bridge
+
+        self.thermalMonitor = thermal
+        self.audioCoordinator = audio
+        self.feedbackEngine = feedback
+        self.pipCoordinator = pip
+        self.walkForwardEngine = wfEngine
+        self.orchestrator = orch
     }
 
-    /// Runs launch-time initialization off the main thread: disclosure check, protocol config,
-    /// daily candle retention pruner, and 7-day signing reminder bootstrap.
     public func performLaunchTasks() async {
         defer { isBootstrapping = false }
 
@@ -62,7 +120,9 @@ public final class KairosAppContainer {
 
             let config = try await protocolConfigStore.loadConfig()
             self.activeProtocolConfig = config
-            self.lastActiveChartURL = config.activeMirrorURL
+            if config.activeMirrorURL != bridgeController.currentURL {
+                bridgeController.load(url: config.activeMirrorURL)
+            }
 
             let pruned = try await marketDataStore.pruneExpiredCandles()
             self.prunedCandlesOnLaunch = pruned
@@ -71,6 +131,7 @@ public final class KairosAppContainer {
         }
 
         await signingReminderScheduler.bootstrap()
+        await orchestrator.start()
     }
 
     public func acceptFirstRunDisclosure() async {
@@ -85,21 +146,26 @@ public final class KairosAppContainer {
             )
             self.hasAcceptedDisclosure = true
         } catch {
-            // Keep gate active if SQLite write failed.
             self.hasAcceptedDisclosure = false
         }
     }
 
     public func applyUpdatedProtocolConfig(_ config: ProtocolConfig) {
+        let hostChanged = config.activeMirrorURL != activeProtocolConfig.activeMirrorURL
         self.activeProtocolConfig = config
-        self.lastActiveChartURL = config.activeMirrorURL
+        if hostChanged {
+            bridgeController.load(url: config.activeMirrorURL)
+        }
     }
 
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         if phase == .active {
-            thermalState = ProcessInfo.processInfo.thermalState
+            thermalMonitor.refresh()
+            orchestrator.applyThermalPolicyUpdate()
             signingReminderScheduler.refreshCountdown()
+            audioCoordinator.handleForegroundActive()
         }
+        orchestrator.handleScenePhase(phase)
     }
 }
 

@@ -160,6 +160,7 @@ jobs:
 
           # 5. Verify required bundled resources exist
           test -f "$APP_DST/WebSocketSniffer.js"
+          test -f "$APP_DST/AssetSwitchHelper.js"
           test -f "$APP_DST/Assets.car"
 
           # 6. Zip Payload/Kairos.app into Kairos-unsigned.ipa

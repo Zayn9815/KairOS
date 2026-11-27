@@ -831,8 +831,8 @@ public enum SessionRiskState: Sendable, Equatable {
 public protocol SessionRiskGuarding: Actor {
     func currentState(nowServerEpoch: TimeInterval?, healthState: TelemetryHealthState) -> SessionRiskState
     func evaluateStakeGuidance(winProb: Double, payoutDecimal: Double, nowServerEpoch: TimeInterval?, healthState: TelemetryHealthState) -> SessionRiskState
-    func onPassiveOrderOpened(stake: Double, equity: Double, nowServerEpoch: TimeInterval?) throws -> SessionRiskState
-    func onPassiveOrderClosed(profit: Double, isWin: Bool, equity: Double, nowServerEpoch: TimeInterval?) throws -> SessionRiskState
+    func onPassiveOrderOpened(stake: Double, equity: Double, nowServerEpoch: TimeInterval?) async throws -> SessionRiskState
+    func onPassiveOrderClosed(profit: Double, isWin: Bool, equity: Double, nowServerEpoch: TimeInterval?) async throws -> SessionRiskState
 }
 
 // MARK: - 6. Strategy Lab & PiP Contracts

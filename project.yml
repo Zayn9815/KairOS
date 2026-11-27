@@ -41,6 +41,8 @@ targets:
           - "Core/Network/*.js"
       - path: Sources/Core/Network/WebSocketSniffer.js
         buildPhase: resources
+      - path: Sources/Core/Network/AssetSwitchHelper.js
+        buildPhase: resources
       - path: Resources/Assets.xcassets
         buildPhase: resources
     settings:
