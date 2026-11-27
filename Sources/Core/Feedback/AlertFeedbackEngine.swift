@@ -188,7 +188,7 @@ public final class AlertFeedbackEngine {
         do {
             try engine.start()
             let pattern = try CHHapticPattern(events: events, parameters: [])
-            let player = try engine.makePlayer(withPattern: pattern)
+            let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
             AudioServicesPlaySystemSound(fallbackSound)
