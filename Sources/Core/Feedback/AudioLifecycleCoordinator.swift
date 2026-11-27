@@ -183,6 +183,6 @@ public final class AudioLifecycleCoordinator {
 private extension Data {
     mutating func append<T: FixedWidthInteger>(littleEndian value: T) {
         var v = value.littleEndian
-        withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
     }
 }
