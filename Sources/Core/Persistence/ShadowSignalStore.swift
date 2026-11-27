@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 
@@ -949,14 +950,14 @@ public actor ShadowSignalStore: ShadowSignalStoring {
 
         let logP = log(clampedP)
         let logQ = log(1.0 - clampedP)
-        let logNFact = lgamma(Double(trials + 1))
+        let logNFact = Darwin.lgamma(Double(trials + 1))
 
         var logTerms: [Double] = []
         logTerms.reserveCapacity(trials - wins + 1)
         var maxLogTerm = -Double.infinity
 
         for k in wins...trials {
-            let logChoose = logNFact - lgamma(Double(k + 1)) - lgamma(Double(trials - k + 1))
+            let logChoose = logNFact - Darwin.lgamma(Double(k + 1)) - Darwin.lgamma(Double(trials - k + 1))
             let term = logChoose + Double(k) * logP + Double(trials - k) * logQ
             logTerms.append(term)
             if term > maxLogTerm { maxLogTerm = term }
