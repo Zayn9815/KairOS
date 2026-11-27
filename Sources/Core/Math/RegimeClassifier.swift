@@ -212,7 +212,7 @@ public enum RegimeClassifier {
         }
 
         guard theta > 1e-18 else { return (vr, 0.0) }
-        let zStar = (vr - 1.0) / sqrt(theta)
+        let zStar = (sqrt(Double(n)) * (vr - 1.0)) / sqrt(theta)
         return (
             vr.isFinite ? vr : 1.0,
             zStar.isFinite ? zStar : 0.0
