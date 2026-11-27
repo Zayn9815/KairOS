@@ -12,17 +12,17 @@ import Foundation
 /// 4. `dailyStopLocked`: At `-5.0%` daily PnL OR `10` daily trades -> locked until 00:00 UTC rollover.
 /// 5. `dailyProfitLocked`: At `+6.0%` daily PnL OR `40%` giveback from a peak `>= +4.0%` -> locked until rollover.
 public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
-    public static let normalMinEV = 0.020
-    public static let cautionMinEV = 0.040
-    public static let maxQuarterKellyCap = 0.020
-    public static let antiMartingaleRatioThreshold = 1.35
-    public static let cooldownDurationSeconds: TimeInterval = 45.0 * 60.0
-    public static let maxDailyTrades = 10
-    public static let cautionDrawdownPct = -0.025
-    public static let dailyStopLossPct = -0.050
-    public static let dailyProfitTargetPct = 0.060
-    public static let profitPeakActivationPct = 0.040
-    public static let profitGivebackRatio = 0.40
+    public static var normalMinEV: Double { 0.020 }
+    public static var cautionMinEV: Double { 0.040 }
+    public static var maxQuarterKellyCap: Double { 0.020 }
+    public static var antiMartingaleRatioThreshold: Double { 1.35 }
+    public static var cooldownDurationSeconds: TimeInterval { 45.0 * 60.0 }
+    public static var maxDailyTrades: Int { 10 }
+    public static var cautionDrawdownPct: Double { -0.025 }
+    public static var dailyStopLossPct: Double { -0.050 }
+    public static var dailyProfitTargetPct: Double { 0.060 }
+    public static var profitPeakActivationPct: Double { 0.040 }
+    public static var profitGivebackRatio: Double { 0.40 }
 
     private let ledgerStore: LedgerStore<Mode>
     private var activeAnchor: LockoutAnchor?
