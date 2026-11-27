@@ -89,7 +89,7 @@ final class QuantMathTests: XCTestCase {
     // MARK: - 3. Hurst H(2), Lo-MacKinlay VR(4)/Z*(4), CHOP(14) & Kalman/OU Half-Life
 
     func testRegimeIndicatorsAndOUHalfLifeMath() {
-        // Strong persistent trend -> H(2) > 0.55, VR(4) > 1.0, Z*(4) > 0, CHOP(14) < 50
+        // Strong positively autocorrelated persistent trend -> H(2) > 0.55, VR(4) > 1.0, Z*(4) > 1.65, CHOP(14) < 50
         let trendingBars = makeSyntheticCandles(count: 240, trending: true, seed: 99)
         let trendingCloses = trendingBars.map(\.close)
         let hTrend = RegimeClassifier.variogramHurstH2(closes: trendingCloses)
@@ -98,15 +98,16 @@ final class QuantMathTests: XCTestCase {
 
         XCTAssertGreaterThan(hTrend, 0.55)
         XCTAssertGreaterThan(vrTrend, 1.0)
-        XCTAssertGreaterThan(zTrend, 1.0)
+        XCTAssertGreaterThan(zTrend, 1.65)
         XCTAssertLessThan(chopTrend, 50.0)
 
-        // Fast mean-reverting AR(1) deviations around constant level -> valid -1 < gamma < -0.10 & finite half-life <= 6
+        // True discrete OU AR(1) process (phi = 0.72 -> gamma = -0.28 -> theoretical half-life ~ 2.1 bars)
+        var rng = Xoshiro256StarStar(seed: 2026)
         var mrCloses: [Double] = [1.1000]
-        var dev = 0.0020
-        for i in 1..<80 {
-            let shock = (i % 2 == 0) ? 0.0003 : -0.0003
-            dev = 0.55 * dev + shock // AR(1) phi = 0.55 -> gamma = -0.45 -> half-life ~ 1.16 bars
+        var dev = 0.0015
+        for _ in 1..<120 {
+            let shock = (rng.nextUnitDouble() - 0.5) * 0.0012
+            dev = 0.72 * dev + shock
             mrCloses.append(1.1000 + dev)
         }
         let kalman = RegimeClassifier.runCausalKalman2State(closes: mrCloses)
@@ -117,7 +118,7 @@ final class QuantMathTests: XCTestCase {
             XCTAssertLessThan(g, -0.10)
             XCTAssertLessThanOrEqual(hl, 6.0)
         } else {
-            XCTFail("Expected valid OU mean-reverting half-life")
+            XCTFail("Expected valid OU mean-reverting half-life (gamma=\(String(describing: ou.gamma)))")
         }
     }
 
@@ -126,15 +127,23 @@ final class QuantMathTests: XCTestCase {
     private func makeSyntheticCandles(count: Int, trending: Bool, seed: UInt64) -> [ClosedCandle] {
         var rng = Xoshiro256StarStar(seed: seed)
         var price = 1.1000
+        var prevRet = 0.0005
         var out: [ClosedCandle] = []
         out.reserveCapacity(count)
 
         for i in 0..<count {
             let u = (rng.nextUnitDouble() - 0.5) * 2.0
-            let step = trending ? (0.00045 + u * 0.00012) : (u * 0.0006 - (price - 1.1000) * 0.12)
+            let step: Double
+            if trending {
+                // Positively autocorrelated momentum returns (r_t = 0.65 * r_{t-1} + drift + shock)
+                prevRet = 0.65 * prevRet + 0.00025 + u * 0.00045
+                step = prevRet
+            } else {
+                step = u * 0.0006 - (price - 1.1000) * 0.12
+            }
             let open = price
             let close = max(0.5, open + step)
-            let wick = 0.00025 + abs(u) * 0.0002
+            let wick = 0.00020 + abs(u) * 0.00015
             out.append(
                 ClosedCandle(
                     symbol: "EURUSD",
