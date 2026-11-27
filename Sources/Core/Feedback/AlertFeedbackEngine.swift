@@ -20,13 +20,14 @@ public final class AlertFeedbackEngine {
     public var isMutedByRiskLockout: Bool = false
 
     private var hapticEngine: CHHapticEngine?
-    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var speechSynthesizer: AVSpeechSynthesizer?
+    private var didAttemptHapticsInit = false
 
-    public init() {
-        prepareHapticsIfSupported()
-    }
+    public init() {}
 
     public func prepareHapticsIfSupported() {
+        guard !didAttemptHapticsInit else { return }
+        didAttemptHapticsInit = true
         guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
         do {
             let engine = try CHHapticEngine()
@@ -40,6 +41,7 @@ public final class AlertFeedbackEngine {
             self.hapticEngine = engine
         } catch {
             self.hapticEngine = nil
+            CrashAndErrorLogger.shared.log(.warning, category: "Haptics", "CHHapticEngine init skipped: \(error.localizedDescription)")
         }
     }
 
@@ -181,6 +183,9 @@ public final class AlertFeedbackEngine {
     }
 
     private func playHapticEvents(_ events: [CHHapticEvent], fallbackSound: SystemSoundID) {
+        if hapticEngine == nil && !didAttemptHapticsInit {
+            prepareHapticsIfSupported()
+        }
         guard let engine = hapticEngine else {
             AudioServicesPlaySystemSound(fallbackSound)
             return
@@ -196,12 +201,20 @@ public final class AlertFeedbackEngine {
     }
 
     private func speak(_ text: String) {
-        if speechSynthesizer.isSpeaking {
-            speechSynthesizer.stopSpeaking(at: .immediate)
+        let synth: AVSpeechSynthesizer
+        if let existing = speechSynthesizer {
+            synth = existing
+        } else {
+            let created = AVSpeechSynthesizer()
+            speechSynthesizer = created
+            synth = created
+        }
+        if synth.isSpeaking {
+            synth.stopSpeaking(at: .immediate)
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = 0.54
         utterance.volume = 0.85
-        speechSynthesizer.speak(utterance)
+        synth.speak(utterance)
     }
 }

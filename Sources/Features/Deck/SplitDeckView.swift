@@ -2,20 +2,19 @@ import SwiftUI
 import WebKit
 
 /// Primary Split-Deck execution workspace:
-/// - Wrapped in `GeometryReader` with `.ignoresSafeArea(.keyboard, edges: .bottom)`.
-/// - Pins a compact 76–88 pt Arctic Glass HUD bar above the single persistent Quotex `WKWebView`
-///   so Quotex manual Buy/Sell buttons remain 100% unobstructed.
-/// - Surfaces complete v1.3 diagnostic metadata (Regime, OU Half-Life, EWMA Pin-Risk, Toxic Radar,
-///   Crowd-Trap Sentiment, Calibrated EV, Pair Live Health) on tap.
+/// - Completely isolates the single persistent Quotex `WKWebView` inside `IsolatedQuotexWebViewHost`
+///   so high-frequency ticks NEVER trigger `updateUIView` churn or UIKit `UpdateCycle` crashes on tap.
+/// - Displays an unmistakable, user-friendly BUY ▲ (CALL) / SELL ▼ (PUT) / WAIT / BLOCKED Signal
+///   Indicator bar with `(i)` plain-English InfoTip, 1-tap Math & Regime Diagnostics, PiP toggle,
+///   and Settings access while keeping Quotex's Buy/Sell controls 100% unobstructed below.
 public struct SplitDeckView: View {
-    @Bindable public var orchestrator: SignalOrchestrator
+    public let orchestrator: SignalOrchestrator
     public let bridgeController: QuotexBridgeController
     public let pipCoordinator: PiPHUDCoordinator
     public let thermalState: ProcessInfo.ThermalState
     public let onOpenInspector: () -> Void
     public let onOpenSettings: () -> Void
-
-    @State private var showDiagnosticsPopover = false
+    public let onOpenLogs: () -> Void
 
     public init(
         orchestrator: SignalOrchestrator,
@@ -23,7 +22,8 @@ public struct SplitDeckView: View {
         pipCoordinator: PiPHUDCoordinator,
         thermalState: ProcessInfo.ThermalState,
         onOpenInspector: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void
+        onOpenSettings: @escaping () -> Void,
+        onOpenLogs: @escaping () -> Void
     ) {
         self.orchestrator = orchestrator
         self.bridgeController = bridgeController
@@ -31,50 +31,119 @@ public struct SplitDeckView: View {
         self.thermalState = thermalState
         self.onOpenInspector = onOpenInspector
         self.onOpenSettings = onOpenSettings
+        self.onOpenLogs = onOpenLogs
     }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            DeckSignalHeaderView(
+                orchestrator: orchestrator,
+                bridgeController: bridgeController,
+                pipCoordinator: pipCoordinator,
+                thermalState: thermalState,
+                onOpenInspector: onOpenInspector,
+                onOpenSettings: onOpenSettings,
+                onOpenLogs: onOpenLogs
+            )
+
+            IsolatedQuotexWebViewHost(bridgeController: bridgeController)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 6)
+                .padding(.bottom, 4)
+        }
+        .background(SapphireAtmosphereBackground(thermalState: thermalState))
+    }
+}
+
+/// Strictly isolated `WKWebView` wrapper reading ZERO `@Observable` properties in `body`.
+/// Mirrors Slice 1's crash-free direct `UIViewRepresentable<WKWebView>` architecture:
+/// `WKWebView` is created lazily inside `makeUIView` after `UIWindowScene` exists, returned
+/// directly with zero wrapper `UIView` reparenting, and `updateUIView` is intentionally empty.
+private struct IsolatedQuotexWebViewHost: View {
+    let bridgeController: QuotexBridgeController
+
+    var body: some View {
+        QuotexDirectWebView(bridgeController: bridgeController)
+    }
+}
+
+private struct QuotexDirectWebView: UIViewRepresentable {
+    let bridgeController: QuotexBridgeController
+
+    func makeUIView(context: Context) -> WKWebView {
+        bridgeController.makeOrReuseWebView()
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - Compact Arctic Glass Signal Header (Unmistakable BUY / SELL / WAIT Indicator)
+
+private struct DeckSignalHeaderView: View {
+    @Bindable var orchestrator: SignalOrchestrator
+    @Bindable var bridgeController: QuotexBridgeController
+    @Bindable var pipCoordinator: PiPHUDCoordinator
+    let thermalState: ProcessInfo.ThermalState
+    let onOpenInspector: () -> Void
+    let onOpenSettings: () -> Void
+    let onOpenLogs: () -> Void
+
+    @State private var showDiagnosticsPopover = false
+    @State private var pipToastMessage: String?
 
     private var activeDiagnostics: PairLiveDiagnostics? {
         orchestrator.diagnosticsBySymbol[orchestrator.activeChartSymbol]
     }
 
-    private var activeScore: Double {
-        if let cand = activeDiagnostics?.latestCandidate {
-            return cand.setupQualityScore
-        }
-        if let toxic = activeDiagnostics?.toxicReading {
-            return toxic.score
-        }
-        return bridgeController.isConnected ? 80 : 0
+    private var readout: LiveSignalReadout {
+        orchestrator.liveSignalReadout
     }
 
-    private var scoreMode: ScoreRingGaugeView.Mode {
-        if activeDiagnostics?.latestCandidate == nil, activeDiagnostics?.toxicReading != nil {
-            return .toxicRadar
+    private var actionColor: Color {
+        switch readout.action {
+        case .buy: return ArcticGlassTheme.mintCall
+        case .sell: return ArcticGlassTheme.crimsonPut
+        case .armingBuy, .armingSell: return ArcticGlassTheme.arcticAmber
+        case .wait: return ArcticGlassTheme.chipCyan
+        case .blocked: return ArcticGlassTheme.crimsonPut
         }
-        return .setupQuality
     }
 
-    public var body: some View {
-        GeometryReader { _ in
-            VStack(spacing: 0) {
-                topHudBar
-                    .padding(.horizontal, 8)
-                    .padding(.top, 6)
-                    .padding(.bottom, 5)
+    private var actionIcon: String {
+        switch readout.action {
+        case .buy: return "arrow.up.circle.fill"
+        case .sell: return "arrow.down.circle.fill"
+        case .armingBuy: return "clock.arrow.circlepath"
+        case .armingSell: return "clock.arrow.circlepath"
+        case .wait: return "eye.fill"
+        case .blocked: return "hand.raised.fill"
+        }
+    }
 
-                activeAlertBanners
+    var body: some View {
+        VStack(spacing: 4) {
+            signalHudCard
+                .padding(.horizontal, 8)
+                .padding(.top, 5)
+                .padding(.bottom, 4)
 
-                PersistentWebViewContainer(webView: bridgeController.webView)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 4)
+            if let pipToastMessage {
+                bannerRow(
+                    icon: "pip.enter",
+                    text: pipToastMessage,
+                    color: ArcticGlassTheme.arcticAmber,
+                    actionTitle: "Hide",
+                    action: { self.pipToastMessage = nil }
+                )
+                .padding(.horizontal, 8)
             }
-            .background(SapphireAtmosphereBackground(thermalState: thermalState))
+
+            activeAlertBanners
         }
-        .ignoresSafeArea(.keyboard, edges: .bottom)
         .sheet(isPresented: $showDiagnosticsPopover) {
             SignalDiagnosticCardSheet(
                 diagnostics: activeDiagnostics,
+                readout: readout,
                 signal: orchestrator.latestConfirmedOrArmedSignal ?? activeDiagnostics?.latestCandidate,
                 armingState: orchestrator.armingState,
                 riskState: orchestrator.riskState,
@@ -83,212 +152,227 @@ public struct SplitDeckView: View {
                 thermalState: thermalState
             )
             .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 
-    // MARK: - Compact 76–88 pt Arctic Glass HUD Bar
-
-    private var topHudBar: some View {
+    private var signalHudCard: some View {
         let hudModel = orchestrator.currentHUDRenderModel()
         let borderDash: Color? = orchestrator.isDemoAccount ? ArcticGlassTheme.arcticAmber : nil
 
-        return AdaptiveHudContainer(thermalState: thermalState, spacing: 10) {
+        return AdaptiveHudContainer(thermalState: thermalState, spacing: 8) {
             HStack(spacing: 8) {
-                // Left Cluster: ScoreRingGauge + "Now scanning: X" + Demo/Real badge
+                // LEFT: Unmistakable BUY ▲ / SELL ▼ / WAIT Action Pill (Tappable for full Math Diagnostics)
                 Button {
                     showDiagnosticsPopover = true
                 } label: {
-                    HStack(spacing: 8) {
-                        ScoreRingGaugeView(
-                            score: activeScore,
-                            mode: scoreMode,
-                            diameter: 44,
-                            lineWidth: 4.0
+                    VStack(spacing: 2) {
+                        HStack(spacing: 4) {
+                            Image(systemName: actionIcon)
+                                .font(.system(size: 13, weight: .heavy))
+                            Text(readout.action.rawValue)
+                                .font(.system(size: 13, weight: .black, design: .rounded))
+                        }
+                        .foregroundStyle(
+                            (readout.action == .buy || readout.action == .sell)
+                                ? ArcticGlassTheme.canvasTop
+                                : actionColor
                         )
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(orchestrator.isDemoAccount ? "DEMO" : "REAL")
-                                    .font(.system(size: 9, weight: .heavy, design: .rounded))
-                                    .foregroundStyle(
-                                        orchestrator.isDemoAccount
-                                            ? ArcticGlassTheme.arcticAmber
-                                            : ArcticGlassTheme.mintCall
-                                    )
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(
-                                        Capsule().fill(
-                                            (orchestrator.isDemoAccount
-                                                ? ArcticGlassTheme.arcticAmber
-                                                : ArcticGlassTheme.mintCall).opacity(0.16)
-                                        )
-                                    )
-
-                                if hudModel.activeTickSource == .derivReference {
-                                    Text("REF")
-                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(ArcticGlassTheme.arcticAmber)
-                                }
-
-                                if let diag = activeDiagnostics {
-                                    Text("\(Int(diag.turboPayoutPct))%")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(ArcticGlassTheme.mintCall)
-                                }
+                        HStack(spacing: 4) {
+                            Text(String(format: "%02ds", orchestrator.candleCountdownSeconds))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                            if readout.confidencePct > 0 {
+                                Text("• \(readout.confidencePct)%")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                            } else {
+                                Text("• \(readout.recommendedExpiry)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             }
+                        }
+                        .foregroundStyle(
+                            (readout.action == .buy || readout.action == .sell)
+                                ? ArcticGlassTheme.canvasTop.opacity(0.9)
+                                : ArcticGlassTheme.textPrimary
+                        )
+                    }
+                    .frame(minWidth: 92)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .fill(
+                                (readout.action == .buy || readout.action == .sell)
+                                    ? actionColor
+                                    : actionColor.opacity(0.18)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(actionColor.opacity(0.85), lineWidth: 1.1)
+                    )
+                }
+                .buttonStyle(.plain)
 
-                            Text(hudModel.scanningSummaryLabel)
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                // CENTER: Pair Name, DEMO/REAL + Payout Badge, Plain-English Signal Explanation
+                Button {
+                    showDiagnosticsPopover = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(spacing: 5) {
+                            Text(orchestrator.isDemoAccount ? "DEMO" : "REAL")
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .foregroundStyle(
+                                    orchestrator.isDemoAccount
+                                        ? ArcticGlassTheme.arcticAmber
+                                        : ArcticGlassTheme.mintCall
+                                )
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    Capsule().fill(
+                                        (orchestrator.isDemoAccount
+                                            ? ArcticGlassTheme.arcticAmber
+                                            : ArcticGlassTheme.mintCall).opacity(0.18)
+                                    )
+                                )
+
+                            Text(hudModel.activeSymbol == "—" ? "Active Chart" : hudModel.activeSymbol)
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .foregroundStyle(ArcticGlassTheme.textPrimary)
                                 .lineLimit(1)
 
-                            if let regime = activeDiagnostics?.regime {
-                                Text("\(regime.regime.rawValue.uppercased()) • HL \(regime.ouHalfLifeBars.map { String(format: "%.1fb", $0) } ?? "—")")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            if let diag = activeDiagnostics {
+                                Text("\(Int(diag.turboPayoutPct))%")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .monospacedDigit()
-                                    .foregroundStyle(ArcticGlassTheme.textSecondary)
-                                    .lineLimit(1)
-                            } else {
-                                Text("Warmup \(activeDiagnostics?.barsCollectedM1 ?? 0)/200 • \(bridgeController.totalFramesCaptured)f")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(ArcticGlassTheme.textSecondary)
-                                    .lineLimit(1)
+                                    .foregroundStyle(ArcticGlassTheme.mintCall)
+                            }
+                        }
+
+                        Text(readout.subtitle)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(bridgeController.isConnected ? ArcticGlassTheme.mintCall : ArcticGlassTheme.arcticAmber)
+                                .frame(width: 6, height: 6)
+                            Text(bridgeController.isConnected ? "Live • \(bridgeController.totalFramesCaptured)f" : "Connecting...")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+
+                            if readout.isDemoPreview {
+                                Text("PREVIEW")
+                                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                                    .foregroundStyle(ArcticGlassTheme.arcticAmber)
+                            } else if readout.isVerifiedEdge {
+                                Text("VERIFIED")
+                                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                                    .foregroundStyle(ArcticGlassTheme.mintCall)
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
-                Spacer(minLength: 2)
+                // RIGHT: (i) Signal Info, Watchlist Quick Switch, PiP Toggle, Settings
+                VStack(spacing: 4) {
+                    HStack(spacing: 5) {
+                        InfoTipButton(topic: .signalBanner, iconSize: 15)
 
-                // Center Cluster: Primary State Capsule + Tabular Countdown + Intrabar micro-badge
-                stateCapsuleView
-
-                // Right Cluster: Watchlist Quick-Switch (if needed), PiP Toggle, Settings/Inspector
-                HStack(spacing: 6) {
-                    if orchestrator.scanMode == .watchlist,
-                       let sig = orchestrator.latestConfirmedOrArmedSignal,
-                       sig.bucket.symbol != orchestrator.activeChartSymbol
-                    {
                         Button {
-                            Task { await orchestrator.switchChartToAsset(symbol: sig.bucket.symbol) }
+                            if pipCoordinator.isPiPActive {
+                                pipCoordinator.stopPiPWithoutDestroyingLayer()
+                                pipToastMessage = nil
+                            } else {
+                                pipCoordinator.startPiPIfReady()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                                    if !pipCoordinator.isPiPActive {
+                                        pipToastMessage = pipCoordinator.statusMessage
+                                    }
+                                }
+                            }
                         } label: {
-                            Image(systemName: "arrow.right.circle.fill")
-                                .font(.system(size: 20))
-                                .foregroundStyle(ArcticGlassTheme.mintCall)
+                            Image(systemName: pipCoordinator.isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(pipCoordinator.isPiPActive ? ArcticGlassTheme.mintCall : ArcticGlassTheme.textPrimary)
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(ArcticGlassTheme.canvasTop.opacity(0.68)))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Switch chart to \(sig.displayName)")
-                    }
+                        .accessibilityLabel("Toggle Floating PiP HUD")
 
-                    Button {
-                        if pipCoordinator.isPiPActive {
-                            pipCoordinator.stopPiPWithoutDestroyingLayer()
-                        } else {
-                            pipCoordinator.startPiPIfReady()
+                        Button {
+                            onOpenSettings()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArcticGlassTheme.canvasTop)
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(ArcticGlassTheme.callMintCyanGradient))
                         }
-                    } label: {
-                        Image(systemName: pipCoordinator.isPiPActive ? "pip.exit" : "pip.enter")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(pipCoordinator.isPiPActive ? ArcticGlassTheme.mintCall : ArcticGlassTheme.textPrimary)
-                            .frame(width: 32, height: 32)
-                            .background(Circle().fill(ArcticGlassTheme.canvasTop.opacity(0.65)))
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Settings")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle Floating PiP HUD")
 
-                    Button {
-                        onOpenSettings()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.canvasTop)
-                            .frame(width: 32, height: 32)
-                            .background(Circle().fill(ArcticGlassTheme.callMintCyanGradient))
+                    HStack(spacing: 6) {
+                        if orchestrator.scanMode == .watchlist,
+                           let sig = orchestrator.latestConfirmedOrArmedSignal,
+                           sig.bucket.symbol != orchestrator.activeChartSymbol
+                        {
+                            Button {
+                                Task { await orchestrator.switchChartToAsset(symbol: sig.bucket.symbol) }
+                            } label: {
+                                Text("Go \(sig.displayName)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(ArcticGlassTheme.mintCall)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                showDiagnosticsPopover = true
+                            } label: {
+                                Text("Details")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                            }
+                            .buttonStyle(.plain)
+
+                            Text("•")
+                                .font(.system(size: 9))
+                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+
+                            Button {
+                                onOpenLogs()
+                            } label: {
+                                Text("Logs")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open Settings")
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .frame(minHeight: 76, maxHeight: 86)
+            .frame(minHeight: 78, maxHeight: 94)
             .adaptiveHudChrome(
                 thermalState: thermalState,
                 cornerRadius: 18,
-                tint: hudAccentTint,
+                tint: actionColor,
                 dashedBorderColor: borderDash
             )
         }
     }
-
-    private var hudAccentTint: Color {
-        switch orchestrator.armingState {
-        case .confirmed(let sig, _):
-            return sig.direction == .call ? ArcticGlassTheme.mintCall : ArcticGlassTheme.crimsonPut
-        case .arming:
-            return ArcticGlassTheme.arcticAmber
-        default:
-            return ArcticGlassTheme.canvasMid
-        }
-    }
-
-    private var stateCapsuleView: some View {
-        let (title, accent, intrabar): (String, Color, Bool) = {
-            switch orchestrator.armingState {
-            case .confirmed(let sig, _):
-                return (
-                    sig.direction == .call ? "CALL ▲" : "PUT ▼",
-                    sig.direction == .call ? ArcticGlassTheme.mintCall : ArcticGlassTheme.crimsonPut,
-                    sig.requiresIntrabarWarning
-                )
-            case .arming(let cand, _):
-                return ("ARMING", ArcticGlassTheme.arcticAmber, cand.requiresIntrabarWarning)
-            case .disciplineTelemetryOnly:
-                return ("DISCIPLINE", ArcticGlassTheme.arcticCyan, false)
-            case .aborted:
-                return ("SKIPPED", ArcticGlassTheme.arcticAmber, false)
-            case .scanning:
-                return ("SCANNING", ArcticGlassTheme.chipCyan, false)
-            }
-        }()
-
-        return Button {
-            showDiagnosticsPopover = true
-        } label: {
-            VStack(spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: 11, weight: .heavy, design: .rounded))
-                        .foregroundStyle(accent)
-                    Text(String(format: "%02ds", orchestrator.candleCountdownSeconds))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(ArcticGlassTheme.textPrimary)
-                }
-                if intrabar {
-                    Text("Intrabar - can repaint")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(ArcticGlassTheme.arcticAmber)
-                } else if let exp = orchestrator.activeExpiryValidation {
-                    Text("Exp \(exp.effectiveHorizon.displayLabel)")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(ArcticGlassTheme.textSecondary)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(accent.opacity(0.16)))
-            .overlay(Capsule().stroke(accent.opacity(0.65), lineWidth: 1.0))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Fail-Closed Health, News, Risk & Drift Banners
 
     @ViewBuilder
     private var activeAlertBanners: some View {
@@ -314,7 +398,7 @@ public struct SplitDeckView: View {
             if let news = orchestrator.activeNewsBlackout {
                 bannerRow(
                     icon: "newspaper.fill",
-                    text: "High-Impact Macro News Blackout: \(news.currency) \(news.title)",
+                    text: "Macro News Blackout: \(news.currency) \(news.title)",
                     color: ArcticGlassTheme.arcticAmber
                 )
             }
@@ -322,7 +406,7 @@ public struct SplitDeckView: View {
             if let exp = orchestrator.activeExpiryValidation, !exp.isUIAligned {
                 bannerRow(
                     icon: "clock.badge.exclamationmark",
-                    text: "UI Expiry Drift Warning (\(Int(exp.uiDriftSeconds ?? 0))s mismatch vs \(exp.effectiveHorizon.displayLabel))",
+                    text: "Expiry Drift (\(Int(exp.uiDriftSeconds ?? 0))s vs \(exp.effectiveHorizon.displayLabel))",
                     color: ArcticGlassTheme.arcticAmber
                 )
             }
@@ -331,7 +415,7 @@ public struct SplitDeckView: View {
             case .cooldownLocked(let anchor), .dailyStopLocked(let anchor), .dailyProfitLocked(let anchor):
                 bannerRow(
                     icon: "lock.fill",
-                    text: "Risk Guard Locked (\(anchor.reason.rawValue)) — Alerts Muted",
+                    text: "Anti-Tilt Locked (\(anchor.reason.rawValue)) — Alerts Muted",
                     color: ArcticGlassTheme.crimsonPut
                 )
             default:
@@ -375,40 +459,10 @@ public struct SplitDeckView: View {
     }
 }
 
-/// Hosts the single `WKWebView` owned by `QuotexBridgeController` without re-creating it.
-private struct PersistentWebViewContainer: UIViewRepresentable {
-    let webView: WKWebView
-
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView(frame: .zero)
-        container.backgroundColor = .clear
-        attach(webView, to: container)
-        return container
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        if webView.superview !== uiView {
-            attach(webView, to: uiView)
-        }
-    }
-
-    private func attach(_ wv: WKWebView, to container: UIView) {
-        wv.removeFromSuperview()
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(wv)
-        NSLayoutConstraint.activate([
-            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            wv.topAnchor.constraint(equalTo: container.topAnchor),
-            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-    }
-}
-
-/// Complete v1.3 Signal Card Diagnostic Metadata Sheet displaying every required indicator,
-/// regime, Kalman/OU half-life, Toxic Radar, Crowd-Trap Shield, EV, and bucket health metric.
+/// User-friendly Signal & Quant Diagnostics Sheet with `(i)` InfoTip buttons on every complex section.
 public struct SignalDiagnosticCardSheet: View {
     public let diagnostics: PairLiveDiagnostics?
+    public let readout: LiveSignalReadout
     public let signal: SignalCandidate?
     public let armingState: ArmingState
     public let riskState: SessionRiskState
@@ -418,59 +472,113 @@ public struct SignalDiagnosticCardSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    public init(
+        diagnostics: PairLiveDiagnostics?,
+        readout: LiveSignalReadout = .initial,
+        signal: SignalCandidate?,
+        armingState: ArmingState,
+        riskState: SessionRiskState,
+        clockSyncStatus: ClockSyncStatus,
+        expiryValidation: ExpiryValidationResult?,
+        thermalState: ProcessInfo.ThermalState
+    ) {
+        self.diagnostics = diagnostics
+        self.readout = readout
+        self.signal = signal
+        self.armingState = armingState
+        self.riskState = riskState
+        self.clockSyncStatus = clockSyncStatus
+        self.expiryValidation = expiryValidation
+        self.thermalState = thermalState
+    }
+
+    private var readoutColor: Color {
+        switch readout.action {
+        case .buy: return ArcticGlassTheme.mintCall
+        case .sell, .blocked: return ArcticGlassTheme.crimsonPut
+        case .armingBuy, .armingSell: return ArcticGlassTheme.arcticAmber
+        case .wait: return ArcticGlassTheme.arcticCyan
+        }
+    }
+
     public var body: some View {
         NavigationStack {
             ZStack {
                 SapphireAtmosphereBackground(thermalState: thermalState)
                 ScrollView {
                     VStack(spacing: 12) {
+                        // Top Plain-English Signal Callout Card
+                        ArcticGlassCard(cornerRadius: 18, thermalState: thermalState, accentBorder: readoutColor) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(readout.headline)
+                                        .font(.system(size: 18, weight: .black, design: .rounded))
+                                        .foregroundStyle(readoutColor)
+                                    Spacer()
+                                    InfoTipButton(topic: .signalBanner)
+                                }
+                                Text(readout.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(ArcticGlassTheme.textPrimary)
+                                HStack {
+                                    kvPill("Expiry", readout.recommendedExpiry)
+                                    if readout.confidencePct > 0 {
+                                        kvPill("Confidence", "\(readout.confidencePct)%")
+                                    }
+                                    kvPill("Mode", readout.isVerifiedEdge ? "Verified Edge" : (readout.isDemoPreview ? "Demo Preview" : "Shadow"))
+                                }
+                            }
+                        }
+
                         if let diag = diagnostics {
                             ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack {
                                         Text(diag.displayName)
-                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                            .font(.system(size: 16, weight: .bold, design: .rounded))
                                             .foregroundStyle(ArcticGlassTheme.textPrimary)
                                         Text(diag.marketKind.displayLabel)
-                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(diag.marketKind == .otc ? ArcticGlassTheme.arcticAmber : ArcticGlassTheme.mintCall)
                                         Spacer()
                                         Text(String(format: "%.5f", diag.lastPrice))
-                                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                            .font(.system(size: 14, weight: .bold, design: .monospaced))
                                             .monospacedDigit()
                                             .foregroundStyle(ArcticGlassTheme.mintCall)
                                     }
                                     Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
                                     kvRow("Tick Source", diag.tickSource.rawValue)
                                     kvRow("Payout (Turbo / Std)", "\(Int(diag.turboPayoutPct))% / \(Int(diag.standardPayoutPct))%")
-                                    kvRow("Direction", signal?.direction.rawValue.uppercased() ?? "NONE")
-                                    kvRow("Effective Expiry", signal?.bucket.expiryHorizon.displayLabel ?? expiryValidation?.effectiveHorizon.displayLabel ?? "—")
-                                    kvRow("Entry Mode", signal?.entryMode.shortLabel ?? "NEXT")
-                                    kvRow("Setup Quality", signal.map { String(format: "%.0f / 100", $0.setupQualityScore) } ?? "—")
-                                    kvRow("Calibrated EV", signal.map { String(format: "%+.2f%%", $0.expectedValue * 100.0) } ?? "—")
-                                    kvRow(
-                                        "Pair Live Health",
-                                        signal.map { s in
-                                            let wr = s.rollingBucketWinRate.map { String(format: "%.1f%%", $0 * 100.0) } ?? "—"
-                                            return "\(wr) (N=\(s.rollingBucketSampleCount)) • \(s.promotionStatus.rawValue)"
-                                        } ?? "Warmup: \(diag.barsCollectedM1) m1 / \(diag.barsCollectedM5) m5 bars"
-                                    )
+                                    kvRow("Collected Candles", "\(diag.barsCollectedM1) (1m) • \(diag.barsCollectedM5) (5m)")
+                                    kvRow("Setup Quality", signal.map { String(format: "%.0f / 100", $0.setupQualityScore) } ?? "Warming up")
+                                    kvRow("Calibrated EV", signal.map { String(format: "%+.2f%%", $0.expectedValue * 100.0) } ?? "Pending shadow N")
                                 }
                             }
 
                             if let regime = diag.regime {
                                 ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text("Layer 0 — Regime, Kalman & OU Half-Life")
-                                            .font(.system(size: 14, weight: .bold, design: .rounded))
-                                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                                        HStack {
+                                            Text("Market Regime, Kalman & OU Half-Life")
+                                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                                .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                                            Spacer()
+                                            InfoTipButton(topic: .regimeAndOU)
+                                        }
                                         kvRow("Regime", regime.regime.rawValue.uppercased())
                                         kvRow("Hurst H(2)", String(format: "%.3f", regime.hurstH2))
                                         kvRow("Lo-MacKinlay VR(4) / Z*(4)", String(format: "%.3f / %+.2f", regime.varianceRatio4, regime.zStar4))
                                         kvRow("CHOP(14)", String(format: "%.1f", regime.chop14))
-                                        kvRow("EWMA Vol / P120", String(format: "%.5f (%.0f%%)", regime.ewmaVolatility, regime.ewmaVolPercentile120 * 100))
-                                        kvRow("Pin-Risk Kill-Switch", regime.isPinRiskBlocked ? "BLOCKED" : "CLEAR")
-                                        kvRow("Kalman Velocity / Z", String(format: "%+.6f / %+.2f", regime.kalmanVelocity, regime.kalmanInnovationZ))
+                                        HStack {
+                                            Text("Pin-Risk Kill-Switch")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+                                            InfoTipButton(topic: .pinRisk, iconSize: 13)
+                                            Spacer()
+                                            Text(regime.isPinRiskBlocked ? "BLOCKED (FLAT)" : "CLEAR")
+                                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(regime.isPinRiskBlocked ? ArcticGlassTheme.crimsonPut : ArcticGlassTheme.mintCall)
+                                        }
                                         kvRow("OU Half-Life", regime.ouHalfLifeBars.map { String(format: "%.2f bars", $0) } ?? "N/A")
                                         kvRow("UTC Session", regime.session.rawValue)
                                     }
@@ -480,27 +588,35 @@ public struct SignalDiagnosticCardSheet: View {
                             if diag.marketKind == .otc {
                                 ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text("OTC Defenses — Toxic Radar & Crowd-Trap Shield")
-                                            .font(.system(size: 14, weight: .bold, design: .rounded))
-                                            .foregroundStyle(ArcticGlassTheme.arcticAmber)
+                                        HStack {
+                                            Text("OTC Toxic Radar & Crowd-Trap Shield")
+                                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                                .foregroundStyle(ArcticGlassTheme.arcticAmber)
+                                            Spacer()
+                                            InfoTipButton(topic: .toxicRadar)
+                                            InfoTipButton(topic: .crowdTrap)
+                                        }
                                         if let toxic = diag.toxicReading {
                                             kvRow("Toxic Score", String(format: "%.0f / 100 (%@)", toxic.score, toxic.band.rawValue.uppercased()))
-                                            kvRow("L5R Reversal Rate", String(format: "%.1f%%", toxic.l5rRate * 100))
+                                            kvRow("Last-5s Reversals (L5R)", String(format: "%.1f%%", toxic.l5rRate * 100))
                                             kvRow("Wick-to-Body Ratio", String(format: "%.2f", toxic.wickBodyRatio))
-                                            kvRow("5-pt Payout Override", toxic.payoutCompressionOverrideActive ? "ACTIVE (AUTO-SKIP)" : "Clear")
+                                            kvRow("5-pt Payout Drop Guard", toxic.payoutCompressionOverrideActive ? "ACTIVE (AUTO-SKIP)" : "Clear")
+                                        } else {
+                                            Text("Toxic Radar activates once 25 closed candles are built.")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(ArcticGlassTheme.textSecondary)
                                         }
                                         if let crowd = diag.crowdTrapReading {
-                                            kvRow("B-Book Safe Skew", String(format: "±%.1f%%", crowd.safeSkewThreshold * 100))
-                                            kvRow("Retail CALL Share", crowd.crowdCallRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "Unavailable")
+                                            kvRow("Retail CALL Herd", crowd.crowdCallRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "Waiting for depth/change")
                                             kvRow("Crowd Herd Veto (>70%)", (crowd.isSentimentVetoedForCall || crowd.isSentimentVetoedForPut) ? "ACTIVE" : "Clear")
-                                            kvRow(".000/.500 Pin Guard", crowd.isRoundNumberPinRisk ? "Sweep Reclaim Required" : "Clear")
+                                            kvRow(".000/.500 Round Pin Guard", crowd.isRoundNumberPinRisk ? "Sweep Reclaim Required" : "Clear")
                                         }
                                     }
                                 }
                             }
                         } else {
                             ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-                                Text("Waiting for live ticks from the active Quotex chart...")
+                                Text("Waiting for live ticks from your open Quotex chart...")
                                     .font(.system(size: 14))
                                     .foregroundStyle(ArcticGlassTheme.textSecondary)
                             }
@@ -509,16 +625,31 @@ public struct SignalDiagnosticCardSheet: View {
                     .padding(16)
                 }
             }
-            .navigationTitle("Signal Diagnostics")
+            .navigationTitle("Live Signal & Math")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                        .fontWeight(.bold)
                 }
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func kvPill(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(ArcticGlassTheme.textSecondary)
+            Text(value)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(ArcticGlassTheme.textPrimary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8).fill(ArcticGlassTheme.canvasTop.opacity(0.75)))
     }
 
     private func kvRow(_ key: String, _ value: String) -> some View {

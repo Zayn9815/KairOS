@@ -75,9 +75,13 @@ public struct StrategyLabView: View {
     private var configurationCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Pooled Walk-Forward Configuration")
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .foregroundStyle(ArcticGlassTheme.textPrimary)
+                HStack {
+                    Text("Pooled Walk-Forward Strategy Lab")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(ArcticGlassTheme.textPrimary)
+                    Spacer()
+                    InfoTipButton(topic: .walkForwardLab)
+                }
 
                 Picker("Market", selection: $selectedMarket) {
                     Text("Live").tag(MarketKind.live)
@@ -135,9 +139,12 @@ public struct StrategyLabView: View {
                 }
 
                 HStack {
-                    Text("Entry Mode")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    HStack(spacing: 4) {
+                        Text("Entry Mode")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        InfoTipButton(topic: .currentCandleMode, iconSize: 13)
+                    }
                     Spacer()
                     Picker("Entry Mode", selection: $selectedEntryMode) {
                         Text("NEXT_CANDLE").tag(EntryMode.nextCandle)

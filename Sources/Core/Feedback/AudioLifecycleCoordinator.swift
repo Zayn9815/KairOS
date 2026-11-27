@@ -2,16 +2,11 @@ import AVFoundation
 import Foundation
 import Observation
 
-/// Serialized 4-observer `AVAudioSession` / `AVAudioEngine` lifecycle coordinator.
+/// Crash-proof `AVAudioSession` & silent keepalive `AVAudioPlayer` coordinator strictly
+/// gated to Floating PiP mode.
 ///
-/// Discipline:
-/// - Stops `AVAudioEngine` and deactivates `AVAudioSession` (`notifyOthersOnDeactivation`)
-///   whenever foregrounded in Split-Deck or PiP is disabled.
-/// - Activates `.playback` + `.moviePlayback` strictly when arming Floating PiP.
-/// - Handles interruption (2 bounded retries spaced 600 ms on `.shouldResume`, else surfaces
-///   `"Tap to Resume PiP"`), `AVAudioEngineConfigurationChange`, `routeChangeNotification`
-///   (mutes speaker on `.oldDeviceUnavailable`, stays `.playback` on CarPlay), and
-///   `mediaServicesWereResetNotification`.
+/// Uses an in-memory 1-second silent PCM WAV `AVAudioPlayer` instead of `AVAudioEngine`
+/// so iOS / LiveContainer audio route changes never throw uncatchable Obj-C `NSException`s.
 @MainActor
 @Observable
 public final class AudioLifecycleCoordinator {
@@ -20,92 +15,71 @@ public final class AudioLifecycleCoordinator {
     public private(set) var isSpeakerMutedForRouteDrop = false
     public private(set) var lastAudioError: String?
 
-    private var audioEngine = AVAudioEngine()
-    private var silentSourceNode: AVAudioSourceNode?
+    private var silentPlayer: AVAudioPlayer?
     private var observers: [any NSObjectProtocol] = []
     private var pipArmed = false
+    private var observersRegistered = false
 
-    public init() {
+    public init() {}
+
+    public func ensureObserversRegistered() {
+        guard !observersRegistered else { return }
+        observersRegistered = true
         registerObservers()
     }
 
     public func activateForPiP() {
+        ensureObserversRegistered()
         pipArmed = true
         requiresManualPiPResume = false
-        startAudioSessionAndSilentGraph()
+        startSilentAudioSession()
     }
 
     public func deactivateForForegroundOrPiPOff() {
         pipArmed = false
         requiresManualPiPResume = false
-        stopEngineAndDeactivateSession()
+        stopSilentAudioSession()
     }
 
     public func handleForegroundActive() {
         if pipArmed && !isSessionActive {
-            startAudioSessionAndSilentGraph()
+            startSilentAudioSession()
         } else if !pipArmed && isSessionActive {
-            stopEngineAndDeactivateSession()
+            stopSilentAudioSession()
         }
     }
 
-    private func startAudioSessionAndSilentGraph() {
+    private func startSilentAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
             try session.setActive(true)
-            attachSilentSourceIfNeeded()
-            if !audioEngine.isRunning {
-                audioEngine.prepare()
-                try audioEngine.start()
+
+            if silentPlayer == nil {
+                let wavData = Self.makeSilentWAVData(durationSeconds: 1, sampleRate: 8000)
+                let player = try AVAudioPlayer(data: wavData)
+                player.numberOfLoops = -1
+                player.volume = 0.0
+                player.prepareToPlay()
+                self.silentPlayer = player
             }
+            silentPlayer?.volume = 0.0
+            silentPlayer?.play()
             isSessionActive = true
             lastAudioError = nil
+            CrashAndErrorLogger.shared.log(.info, category: "Audio", "PiP silent audio session activated")
         } catch {
             isSessionActive = false
             lastAudioError = error.localizedDescription
+            CrashAndErrorLogger.shared.log(.error, category: "Audio", "Failed to activate PiP audio: \(error.localizedDescription)")
         }
     }
 
-    private func stopEngineAndDeactivateSession() {
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
+    private func stopSilentAudioSession() {
+        silentPlayer?.stop()
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
         isSessionActive = false
-    }
-
-    private func attachSilentSourceIfNeeded() {
-        guard silentSourceNode == nil else { return }
-        let format = audioEngine.outputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return }
-
-        let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
-            let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            for buffer in ablPointer {
-                if let mData = buffer.mData {
-                    memset(mData, 0, Int(buffer.mDataByteSize))
-                }
-            }
-            _ = frameCount
-            return noErr
-        }
-        audioEngine.attach(node)
-        audioEngine.connect(node, to: audioEngine.mainMixerNode, format: format)
-        audioEngine.mainMixerNode.outputVolume = 0.0
-        self.silentSourceNode = node
-    }
-
-    private func rebuildEngineGraph() {
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
-        audioEngine = AVAudioEngine()
-        silentSourceNode = nil
-        if pipArmed {
-            startAudioSessionAndSilentGraph()
-        }
     }
 
     private func registerObservers() {
@@ -122,14 +96,6 @@ public final class AudioLifecycleCoordinator {
         )
 
         observers.append(
-            nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.rebuildEngineGraph()
-                }
-            }
-        )
-
-        observers.append(
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
                 let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 Task { @MainActor [weak self] in
@@ -141,7 +107,10 @@ public final class AudioLifecycleCoordinator {
         observers.append(
             nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.rebuildEngineGraph()
+                    self?.silentPlayer = nil
+                    if self?.pipArmed == true {
+                        self?.startSilentAudioSession()
+                    }
                 }
             }
         )
@@ -151,7 +120,7 @@ public final class AudioLifecycleCoordinator {
         guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
         switch type {
         case .began:
-            if audioEngine.isRunning { audioEngine.stop() }
+            silentPlayer?.pause()
             isSessionActive = false
         case .ended:
             guard pipArmed else { return }
@@ -159,7 +128,7 @@ public final class AudioLifecycleCoordinator {
             if options.contains(.shouldResume) {
                 for _ in 0..<2 {
                     try? await Task.sleep(nanoseconds: 600_000_000)
-                    startAudioSessionAndSilentGraph()
+                    startSilentAudioSession()
                     if isSessionActive {
                         requiresManualPiPResume = false
                         return
@@ -176,9 +145,44 @@ public final class AudioLifecycleCoordinator {
         guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
         if reason == .oldDeviceUnavailable {
             isSpeakerMutedForRouteDrop = true
-            audioEngine.mainMixerNode.outputVolume = 0.0
+            silentPlayer?.volume = 0.0
         } else if reason == .newDeviceAvailable {
             isSpeakerMutedForRouteDrop = false
         }
+    }
+
+    /// Generates a valid 16-bit mono PCM silent WAV buffer in memory (zero bundle asset needed).
+    private static func makeSilentWAVData(durationSeconds: Int, sampleRate: Int) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let numSamples = max(1, durationSeconds * sampleRate)
+        let dataByteCount = UInt32(numSamples * Int(numChannels) * Int(bitsPerSample / 8))
+        let chunkSize = UInt32(36) + dataByteCount
+        let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign = numChannels * (bitsPerSample / 8)
+
+        var data = Data()
+        data.append(contentsOf: "RIFF".utf8)
+        data.append(littleEndian: chunkSize)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        data.append(littleEndian: UInt32(16))
+        data.append(littleEndian: UInt16(1)) // PCM
+        data.append(littleEndian: numChannels)
+        data.append(littleEndian: UInt32(sampleRate))
+        data.append(littleEndian: byteRate)
+        data.append(littleEndian: blockAlign)
+        data.append(littleEndian: bitsPerSample)
+        data.append(contentsOf: "data".utf8)
+        data.append(littleEndian: dataByteCount)
+        data.append(Data(count: Int(dataByteCount)))
+        return data
+    }
+}
+
+private extension Data {
+    mutating func append<T: FixedWidthInteger>(littleEndian value: T) {
+        var v = value.littleEndian
+        withUnsafeBytes(of: &v) { append(contentsOf: $0) }
     }
 }

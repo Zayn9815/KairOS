@@ -10,6 +10,7 @@ public enum AppMetaKey: String, Sendable, CaseIterable {
     case signingLastRefreshedAt = "signing_last_refreshed_at"
     case scanMode = "scan_mode"
     case day1SpikeChecklistJSON = "day1_spike_checklist_json"
+    case demoLiveSignalPreview = "demo_live_signal_preview"
 }
 
 public enum MarketDataStoreError: Error, LocalizedError, Sendable {

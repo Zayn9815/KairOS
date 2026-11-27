@@ -87,6 +87,7 @@ public struct ScannerDashboardView: View {
             let diag = orchestrator.diagnosticsBySymbol[sym]
             SignalDiagnosticCardSheet(
                 diagnostics: diag,
+                readout: orchestrator.liveSignalReadout,
                 signal: diag?.latestCandidate,
                 armingState: orchestrator.armingState,
                 riskState: orchestrator.riskState,
@@ -100,8 +101,51 @@ public struct ScannerDashboardView: View {
     // MARK: - Top Controls: Search, Live/OTC Filter & Focus/Watchlist Mode
 
     private var scanModeAndFilterBar: some View {
-        ArcticGlassCard(cornerRadius: 18, thermalState: thermalMonitor.policy.state) {
+        let readout = orchestrator.liveSignalReadout
+        let readoutColor: Color = {
+            switch readout.action {
+            case .buy: return ArcticGlassTheme.mintCall
+            case .sell, .blocked: return ArcticGlassTheme.crimsonPut
+            case .armingBuy, .armingSell: return ArcticGlassTheme.arcticAmber
+            case .wait: return ArcticGlassTheme.chipCyan
+            }
+        }()
+
+        return ArcticGlassCard(cornerRadius: 18, thermalState: thermalMonitor.policy.state) {
             VStack(spacing: 10) {
+                // Live Signal Callout Strip right inside Scanner
+                HStack(spacing: 8) {
+                    Text(readout.action.rawValue)
+                        .font(.system(size: 11, weight: .black, design: .rounded))
+                        .foregroundStyle(
+                            (readout.action == .buy || readout.action == .sell)
+                                ? ArcticGlassTheme.canvasTop
+                                : readoutColor
+                        )
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(
+                                (readout.action == .buy || readout.action == .sell)
+                                    ? readoutColor
+                                    : readoutColor.opacity(0.18)
+                            )
+                        )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(readout.headline)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                        Text(readout.subtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    InfoTipButton(topic: .signalBanner)
+                }
+
+                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.18))
+
                 HStack(spacing: 8) {
                     Picker(
                         "Scan Mode",
@@ -114,6 +158,8 @@ public struct ScannerDashboardView: View {
                         Text("Watchlist (Max 5)").tag(ScanMode.watchlist)
                     }
                     .pickerStyle(.segmented)
+
+                    InfoTipButton(topic: .scanMode)
                 }
 
                 HStack(spacing: 8) {
@@ -155,8 +201,8 @@ public struct ScannerDashboardView: View {
                     let cap = thermalMonitor.policy.maxActivePairsCap
                     Text(
                         orchestrator.scanMode == .focus
-                            ? "Focus Mode: Zero outbound frames • Scans active chart pair"
-                            : "Watchlist: \(orchestrator.selectedPairs.count)/5 pinned • Thermal cap: \(cap)"
+                            ? "Focus Mode: Passive • Scans active Quotex chart"
+                            : "Watchlist: \(orchestrator.selectedPairs.count)/5 pinned • Cap: \(cap)"
                     )
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(ArcticGlassTheme.textSecondary)
@@ -177,6 +223,7 @@ public struct ScannerDashboardView: View {
                 Text(orchestrator.scanMode == .focus ? "Active Chart Pair" : "Pinned Watchlist (\(orchestrator.selectedPairs.count)/5)")
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundStyle(ArcticGlassTheme.textPrimary)
+                InfoTipButton(topic: .currentCandleMode, iconSize: 14)
                 Spacer()
                 if orchestrator.scanMode == .watchlist && orchestrator.selectedPairs.count > 1 {
                     Text("Use arrows to reorder")

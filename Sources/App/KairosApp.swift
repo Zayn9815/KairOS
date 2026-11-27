@@ -40,6 +40,7 @@ public final class KairosAppContainer {
 
     public init(paths: RuntimeContainerPaths) throws {
         self.paths = paths
+        CrashAndErrorLogger.shared.install(paths: paths)
         let openedPools = try DatabaseBootstrap.openAll(paths: paths)
         self.pools = openedPools
 
@@ -126,8 +127,10 @@ public final class KairosAppContainer {
 
             let pruned = try await marketDataStore.pruneExpiredCandles()
             self.prunedCandlesOnLaunch = pruned
+            CrashAndErrorLogger.shared.log(.info, category: "Lifecycle", "Launch complete (pruned=\(pruned), host=\(config.activeMirrorHost))")
         } catch {
             self.hasAcceptedDisclosure = false
+            CrashAndErrorLogger.shared.log(.error, category: "Lifecycle", "Launch task error: \(error.localizedDescription)")
         }
 
         await signingReminderScheduler.bootstrap()
@@ -147,6 +150,7 @@ public final class KairosAppContainer {
             self.hasAcceptedDisclosure = true
         } catch {
             self.hasAcceptedDisclosure = false
+            CrashAndErrorLogger.shared.log(.error, category: "Lifecycle", "Failed saving disclosure acceptance: \(error.localizedDescription)")
         }
     }
 
@@ -182,6 +186,7 @@ public struct KairosApp: App {
             _container = State(initialValue: built)
             _bootstrapErrorMessage = State(initialValue: nil)
         } catch {
+            CrashAndErrorLogger.shared.log(.error, category: "Bootstrap", "Container init failed: \(error.localizedDescription)")
             _container = State(initialValue: nil)
             _bootstrapErrorMessage = State(initialValue: error.localizedDescription)
         }

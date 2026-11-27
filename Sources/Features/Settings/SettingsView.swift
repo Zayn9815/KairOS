@@ -1,15 +1,14 @@
 import Security
 import SwiftUI
 
-/// Complete, user-friendly Settings hub for Kairos:
-/// - Scanning & Strategy controls (Focus/Watchlist, Verified TIME slots, experimental toggles)
-/// - Alerts, Haptics (with live Test buttons), Voice Readouts, PiP HUD & Thermal status
-/// - Anti-Tilt Psychology summary, isolated "Reset Demo Sandbox", optional OANDA v20 Keychain token
-/// - 7-Day SideStore/LiveContainer Signing Countdown, WAL-Safe "Export Backup Now" + Share Sheet,
-///   and Protocol Inspector launcher.
+/// Redesigned, user-friendly Settings hub for Kairos:
+/// - Plain-English `(i)` InfoTip icons next to every complex trading, quant, protocol, and PiP setting.
+/// - Dedicated "Show Live BUY/SELL Preview on Demo" toggle (Demo-only; Real always stays behind N>=200 + Holm).
+/// - Crash & Error Logs launcher with unread crash badge, Protocol Inspector, WAL-safe Backups & 7-day Signing Timer.
 public struct SettingsView: View {
     @Bindable public var container: KairosAppContainer
     public let onOpenInspector: () -> Void
+    public let onOpenCrashLogs: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var config: ProtocolConfig = .default
@@ -21,9 +20,16 @@ public struct SettingsView: View {
     @State private var oandaAccountID: String = ""
     @State private var oandaToken: String = ""
 
-    public init(container: KairosAppContainer, onOpenInspector: @escaping () -> Void) {
+    private var crashLogger: CrashAndErrorLogger { CrashAndErrorLogger.shared }
+
+    public init(
+        container: KairosAppContainer,
+        onOpenInspector: @escaping () -> Void,
+        onOpenCrashLogs: @escaping () -> Void = {}
+    ) {
         self.container = container
         self.onOpenInspector = onOpenInspector
+        self.onOpenCrashLogs = onOpenCrashLogs
     }
 
     public var body: some View {
@@ -42,12 +48,23 @@ public struct SettingsView: View {
                                 .background(Capsule().fill(ArcticGlassTheme.flatThermalSurface))
                         }
 
+                        // Quick Help Hint
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                            Text("Tap any (i) icon for a plain-English summary and recommended setting.")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+
                         scanningAndStrategyCard
                         alertsHapticsAndPiPCard
                         psychologyAndSandboxCard
+                        diagnosticsLinkCard
                         signingAndBackupCard
                         optionalOandaCard
-                        diagnosticsLinkCard
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
@@ -60,7 +77,7 @@ public struct SettingsView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .foregroundStyle(ArcticGlassTheme.arcticCyan)
-                        .fontWeight(.semibold)
+                        .fontWeight(.bold)
                 }
             }
             .task {
@@ -88,24 +105,60 @@ public struct SettingsView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - 1. Scanning & Strategy Controls
+    // MARK: - 1. Signals, Scanning & Strategy Controls
 
     private var scanningAndStrategyCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
-            VStack(alignment: .leading, spacing: 10) {
-                sectionTitle("Scanning & Execution Mode", icon: "dot.radiowaves.left.and.right", color: ArcticGlassTheme.arcticCyan)
-
-                Picker(
-                    "Scan Mode",
-                    selection: Binding(
-                        get: { container.orchestrator.scanMode },
-                        set: { mode in Task { await container.orchestrator.setScanMode(mode) } }
-                    )
-                ) {
-                    Text("Focus (Active Chart)").tag(ScanMode.focus)
-                    Text("Pinned Watchlist (Max 5)").tag(ScanMode.watchlist)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    sectionTitle("Signals & Scanning", icon: "dot.radiowaves.left.and.right", color: ArcticGlassTheme.arcticCyan)
+                    Spacer()
+                    InfoTipButton(topic: .scanMode)
                 }
-                .pickerStyle(.segmented)
+
+                // Demo Live Signal Preview Toggle
+                HStack(alignment: .top, spacing: 8) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { container.orchestrator.showDemoLiveSignalPreview },
+                            set: { val in
+                                Task { await container.orchestrator.setDemoLiveSignalPreview(val) }
+                            }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text("Show Live BUY / SELL Preview on Demo")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(ArcticGlassTheme.textPrimary)
+                                InfoTipButton(topic: .demoPreviewSignals, iconSize: 14)
+                            }
+                            Text("Shows live BUY ▲ / SELL ▼ calls on Demo immediately (Real mode stays behind N≥200 + Holm).")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        }
+                    }
+                    .tint(ArcticGlassTheme.mintCall)
+                }
+
+                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Scan Mode")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    Picker(
+                        "Scan Mode",
+                        selection: Binding(
+                            get: { container.orchestrator.scanMode },
+                            set: { mode in Task { await container.orchestrator.setScanMode(mode) } }
+                        )
+                    ) {
+                        Text("Focus (Active Chart)").tag(ScanMode.focus)
+                        Text("Pinned Watchlist (Max 5)").tag(ScanMode.watchlist)
+                    }
+                    .pickerStyle(.segmented)
+                }
 
                 Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
 
@@ -119,10 +172,13 @@ public struct SettingsView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Experimental Intrabar Entry (CURRENT_CANDLE)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Text("5m/30m/1h only (1m blocked). First 20% window, 3s debounce, can repaint, starts shadowOnly.")
+                        HStack(spacing: 4) {
+                            Text("Intrabar Entry (CURRENT_CANDLE)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            InfoTipButton(topic: .currentCandleMode, iconSize: 14)
+                        }
+                        Text("5m/30m/1h only (1m blocked). Can repaint before candle close.")
                             .font(.system(size: 11))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                     }
@@ -139,10 +195,13 @@ public struct SettingsView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Experimental OTC Watchlist Subscriptions")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Text("Market-data-only frames (off by default; enable only if Day-1 Spike confirms zero session eviction).")
+                        HStack(spacing: 4) {
+                            Text("OTC Watchlist Subscriptions")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            InfoTipButton(topic: .otcSubscriptions, iconSize: 14)
+                        }
+                        Text("Experimental market-data-only stream for pinned OTC pairs (recommended OFF).")
                             .font(.system(size: 11))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                     }
@@ -159,10 +218,13 @@ public struct SettingsView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Experimental Background Socket Relay")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Text("Dials 500ms after backgrounding for 30m/1h PiP monitoring; disconnects on foreground return.")
+                        HStack(spacing: 4) {
+                            Text("Background Socket Relay")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            InfoTipButton(topic: .backgroundRelay, iconSize: 14)
+                        }
+                        Text("Optional 30m/1h background PiP feed; auto-disconnects on foreground return.")
                             .font(.system(size: 11))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                     }
@@ -177,16 +239,20 @@ public struct SettingsView: View {
     private var alertsHapticsAndPiPCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
-                sectionTitle("Alerts, Haptics, Voice & PiP HUD", icon: "bell.badge.waveform.fill", color: ArcticGlassTheme.mintCall)
+                HStack {
+                    sectionTitle("Alerts, Haptics, Voice & PiP", icon: "bell.badge.waveform.fill", color: ArcticGlassTheme.mintCall)
+                    Spacer()
+                    InfoTipButton(topic: .pipHud)
+                }
 
-                Toggle("Distinct Tactile Haptics (CALL / PUT / TOXIC)", isOn: Binding(
+                Toggle("Distinct Haptics (BUY / SELL / TOXIC)", isOn: Binding(
                     get: { container.feedbackEngine.hapticsEnabled },
                     set: { container.feedbackEngine.hapticsEnabled = $0 }
                 ))
                 .font(.system(size: 13, weight: .medium))
                 .tint(ArcticGlassTheme.mintCall)
 
-                Toggle("Concise Voice Readouts (AVSpeech)", isOn: Binding(
+                Toggle("Voice Signal Readouts", isOn: Binding(
                     get: { container.feedbackEngine.voiceReadoutsEnabled },
                     set: { container.feedbackEngine.voiceReadoutsEnabled = $0 }
                 ))
@@ -194,10 +260,10 @@ public struct SettingsView: View {
                 .tint(ArcticGlassTheme.mintCall)
 
                 HStack(spacing: 8) {
-                    hapticTestPill("Test CALL", color: ArcticGlassTheme.mintCall) {
+                    hapticTestPill("Test BUY", color: ArcticGlassTheme.mintCall) {
                         container.feedbackEngine.testSignature("call")
                     }
-                    hapticTestPill("Test PUT", color: ArcticGlassTheme.crimsonPut) {
+                    hapticTestPill("Test SELL", color: ArcticGlassTheme.crimsonPut) {
                         container.feedbackEngine.testSignature("put")
                     }
                     hapticTestPill("Test TOXIC", color: ArcticGlassTheme.arcticAmber) {
@@ -209,10 +275,10 @@ public struct SettingsView: View {
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Floating PiP HUD (480×270 16:9)")
+                        Text("Floating PiP HUD (16:9)")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Text("\(container.pipCoordinator.statusMessage) • Thermal: \(container.thermalMonitor.policy.label)")
+                        Text("\(container.pipCoordinator.statusMessage) • \(container.thermalMonitor.policy.label)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                     }
@@ -239,16 +305,21 @@ public struct SettingsView: View {
 
     private var psychologyAndSandboxCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Anti-Tilt Psychology & Risk Guard", icon: "brain.head.profile", color: ArcticGlassTheme.violetAccent)
-                Text("• Quarter-Kelly cap ≤ 2.0% (0% if win prob ≤ breakeven)\n• 2 losses or -2.5% DD -> Caution Half-Size & +4.0% EV floor\n• 3 losses or >1.35x stake increase after loss -> 45m Cooldown Lock\n• -5.0% DD or 10 trades -> Daily Stop until 00:00 UTC\n• +6.0% profit or 40% giveback from ≥+4.0% -> Daily Profit Lock")
-                    .font(.system(size: 11))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    sectionTitle("Anti-Tilt Psychology & Risk Guard", icon: "brain.head.profile", color: ArcticGlassTheme.violetAccent)
+                    Spacer()
+                    InfoTipButton(topic: .antiTiltRisk)
+                }
+
+                Text("• Stake cap ≤ 2.0% Quarter-Kelly\n• 2 losses or -2.5% DD → Caution ½ Size\n• 3 losses or >1.35× Martingale → 45m Lock\n• -5.0% DD or 10 trades → Daily Stop\n• +6.0% profit → Daily Profit Lock")
+                    .font(.system(size: 11.5))
                     .foregroundStyle(ArcticGlassTheme.textSecondary)
 
                 Button {
                     showResetDemoAlert = true
                 } label: {
-                    Label("Reset Demo Sandbox (ledger_demo.sqlite only)", systemImage: "arrow.counterclockwise")
+                    Label("Reset Demo Sandbox (Demo Ledger Only)", systemImage: "arrow.counterclockwise")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(ArcticGlassTheme.crimsonPut)
                         .frame(maxWidth: .infinity)
@@ -260,7 +331,76 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. 7-Day Signing Reminder & WAL-Safe Backup
+    // MARK: - 4. Crash & Error Logs, Protocol Inspector & News Refresh
+
+    private var diagnosticsLinkCard: some View {
+        ArcticGlassCard(
+            cornerRadius: 18,
+            thermalState: container.thermalMonitor.policy.state,
+            accentBorder: crashLogger.previousCrashReport != nil ? ArcticGlassTheme.crimsonPut : ArcticGlassTheme.arcticCyan
+        ) {
+            VStack(spacing: 11) {
+                Button {
+                    dismiss()
+                    onOpenCrashLogs()
+                } label: {
+                    HStack {
+                        Label("Crash & Error Logs (\(crashLogger.entries.count) events)", systemImage: "doc.text.magnifyingglass")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(crashLogger.previousCrashReport != nil ? ArcticGlassTheme.crimsonPut : ArcticGlassTheme.textPrimary)
+                        Spacer()
+                        if crashLogger.previousCrashReport != nil {
+                            Text("CRASH")
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .foregroundStyle(ArcticGlassTheme.canvasTop)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(ArcticGlassTheme.crimsonPut))
+                        }
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+
+                Button {
+                    dismiss()
+                    onOpenInspector()
+                } label: {
+                    HStack {
+                        Label("Protocol Inspector & Quotex Mirrors", systemImage: "waveform.and.magnifyingglass")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+
+                Button {
+                    Task {
+                        await container.orchestrator.refreshMacroNewsNow()
+                        statusBanner = "ForexFactory high-impact calendar refreshed"
+                    }
+                } label: {
+                    HStack {
+                        Label("Refresh ForexFactory News Calendar", systemImage: "newspaper.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - 5. 7-Day Signing Reminder & WAL-Safe Backup
 
     private var signingAndBackupCard: some View {
         let snap = container.signingReminderScheduler.snapshot
@@ -270,27 +410,31 @@ public struct SettingsView: View {
 
         return ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
-                sectionTitle("Signing Reminder & WAL-Safe Backups", icon: "externaldrive.badge.checkmark", color: ArcticGlassTheme.mintCall)
+                HStack {
+                    sectionTitle("7-Day Signing & Backups", icon: "externaldrive.badge.checkmark", color: ArcticGlassTheme.mintCall)
+                    Spacer()
+                    InfoTipButton(topic: .signingBackup)
+                }
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(
                             snap.isExpired
                                 ? "7-Day Signing Expired"
-                                : "\(snap.daysRemaining)d \(snap.hoursRemaining)h left in 7-day SideStore window"
+                                : "\(snap.daysRemaining)d \(snap.hoursRemaining)h left in SideStore window"
                         )
                         .font(.system(size: 12, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(barColor)
-                        Text("Alerts scheduled at Day 5 (48h) & Day 6 (24h). Enable LiveContainer \"Fix Local Notifications\".")
+                        Text("Reminders on Day 5 & Day 6 (enable LiveContainer 'Fix Local Notifications').")
                             .font(.system(size: 10))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                     }
                     Spacer()
-                    Button("Refreshed Today") {
+                    Button("Refreshed") {
                         Task {
                             await container.signingReminderScheduler.markRefreshedToday()
-                            statusBanner = "7-day signing clock reset & Day 5/6 alerts scheduled"
+                            statusBanner = "7-day signing clock reset & alerts scheduled"
                         }
                     }
                     .font(.system(size: 11, weight: .bold))
@@ -318,7 +462,7 @@ public struct SettingsView: View {
                         } else {
                             Image(systemName: "square.and.arrow.up.on.square.fill")
                         }
-                        Text("Export Backup Now (All 4 SQLite Pools + JSON)")
+                        Text("Export Backup Now (All 4 Databases)")
                             .font(.system(size: 13, weight: .bold))
                     }
                     .frame(maxWidth: .infinity)
@@ -332,12 +476,12 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 5. Optional OANDA v20 Practice Spread Audit (Keychain)
+    // MARK: - 6. Optional OANDA v20 Practice Spread Audit (Keychain)
 
     private var optionalOandaCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Optional OANDA v20 Practice Token (Live Audit)", icon: "key.fill", color: ArcticGlassTheme.arcticCyan)
+                sectionTitle("Optional OANDA v20 Token (Live Spread Audit)", icon: "key.fill", color: ArcticGlassTheme.arcticCyan)
                 TextField("OANDA Account ID (optional)", text: $oandaAccountID)
                     .font(.system(size: 12, design: .monospaced))
                     .textInputAutocapitalization(.never)
@@ -355,46 +499,6 @@ public struct SettingsView: View {
                 }
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(ArcticGlassTheme.arcticCyan)
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    // MARK: - 6. Protocol Inspector & News Refresh
-
-    private var diagnosticsLinkCard: some View {
-        ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
-            VStack(spacing: 10) {
-                Button {
-                    dismiss()
-                    onOpenInspector()
-                } label: {
-                    HStack {
-                        Label("Protocol Inspector, Mirrors & Day-1 Spike", systemImage: "waveform.and.magnifyingglass")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
-
-                Button {
-                    Task {
-                        await container.orchestrator.refreshMacroNewsNow()
-                        statusBanner = "ForexFactory high-impact calendar refreshed"
-                    }
-                } label: {
-                    HStack {
-                        Label("Refresh ForexFactory Macro News Calendar", systemImage: "newspaper.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
-                        Spacer()
-                    }
-                }
                 .buttonStyle(.plain)
             }
         }
@@ -430,7 +534,7 @@ public struct SettingsView: View {
             try? await container.protocolConfigStore.saveConfig(updated)
             container.applyUpdatedProtocolConfig(updated)
             await container.orchestrator.reloadConfig(updated)
-            statusBanner = "Settings saved to market_candles.sqlite"
+            statusBanner = "Settings saved"
         }
     }
 
@@ -444,6 +548,7 @@ public struct SettingsView: View {
             showShareSheet = true
         } catch {
             statusBanner = "Backup failed: \(error.localizedDescription)"
+            CrashAndErrorLogger.shared.log(.error, category: "Backup", "Export failed: \(error.localizedDescription)")
         }
     }
 }

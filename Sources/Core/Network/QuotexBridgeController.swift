@@ -4,18 +4,17 @@ import WebKit
 
 /// `@MainActor` owner of the single persistent Quotex `WKWebView`.
 ///
-/// Enforces:
-/// - Single persistent WebView across the entire app lifecycle (never frozen on tab switches).
-/// - `WebSocketSniffer.js` injected at `.atDocumentStart` in `WKContentWorld.page` via a weak
-///   `WKScriptMessageHandler` proxy (`qxTelemetry`).
-/// - `AssetSwitchHelper.js` executed strictly on manual user tap via `callAsyncJavaScript` in
-///   `WKContentWorld.defaultClient` (zero Call/Put clicks, zero stake mutations).
-/// - Jetsam recovery via `webViewWebContentProcessDidTerminate(_:)` restoring the last URL/symbol.
-/// - Clean `removeScriptMessageHandler(forName: "qxTelemetry", contentWorld: .page)` on teardown.
+/// Crash-Proof LiveContainer / iOS 26 Lifecycle:
+/// - Does NOT instantiate `WKWebView` during `KairosApp.init()` (before `UIWindowScene` exists).
+/// - Creates `WKWebView` lazily inside `makeOrReuseWebView()` called strictly from
+///   `UIViewRepresentable.makeUIView(context:) -> WKWebView`, returning `WKWebView` directly
+///   with zero wrapper `UIView` reparenting.
+/// - Implements both `WKNavigationDelegate` and `WKUIDelegate` (safely handling popups and JS dialogs).
+/// - Injects strictly read-only `WebSocketSniffer.js` in `WKContentWorld.page` via a weak proxy.
 @MainActor
 @Observable
-public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
-    public private(set) var webView: WKWebView
+public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUIDelegate {
+    public private(set) var webView: WKWebView?
     public private(set) var isConnected: Bool = false
     public private(set) var isLoading: Bool = false
     public private(set) var currentURL: URL
@@ -37,8 +36,20 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
         self.lastLoadedURL = initialURL
         self.protocolConfigStore = protocolConfigStore
         self.frameParser = frameParser
+        super.init()
+    }
+
+    /// Lazily constructs the single persistent `WKWebView` strictly inside `makeUIView`
+    /// once UIKit's `UIWindowScene` is active.
+    public func makeOrReuseWebView() -> WKWebView {
+        if let existing = webView {
+            return existing
+        }
 
         let userContentController = WKUserContentController()
+        let weakProxy = WeakScriptMessageProxy(target: self)
+        userContentController.add(weakProxy, contentWorld: .page, name: "qxTelemetry")
+
         if let scriptURL = Bundle.main.url(forResource: "WebSocketSniffer", withExtension: "js"),
            let source = try? String(contentsOf: scriptURL, encoding: .utf8)
         {
@@ -49,6 +60,8 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
                 in: .page
             )
             userContentController.addUserScript(snifferScript)
+        } else {
+            CrashAndErrorLogger.shared.log(.error, category: "WebView", "WebSocketSniffer.js missing from bundle")
         }
 
         let configuration = WKWebViewConfiguration()
@@ -57,17 +70,17 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let wv = WKWebView(frame: .zero, configuration: configuration)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
         wv.isOpaque = false
         wv.backgroundColor = UIColor(red: 5.0 / 255.0, green: 15.0 / 255.0, blue: 32.0 / 255.0, alpha: 1.0)
         wv.scrollView.backgroundColor = wv.backgroundColor
+        wv.allowsBackForwardNavigationGestures = false
+
         self.webView = wv
-
-        super.init()
-
-        let weakProxy = WeakScriptMessageProxy(target: self)
-        userContentController.add(weakProxy, contentWorld: .page, name: "qxTelemetry")
-        self.webView.navigationDelegate = self
-        self.load(url: initialURL)
+        wv.load(URLRequest(url: lastLoadedURL))
+        CrashAndErrorLogger.shared.log(.info, category: "WebView", "WKWebView mounted cleanly on UIWindowScene: \(lastLoadedURL.absoluteString)")
+        return wv
     }
 
     public func setPassiveEventHandler(_ handler: @escaping @MainActor ([QXPassiveEvent]) -> Void) {
@@ -77,21 +90,21 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
     public func load(url: URL) {
         self.currentURL = url
         self.lastLoadedURL = url
-        self.webView.load(URLRequest(url: url))
+        self.webView?.load(URLRequest(url: url))
     }
 
     public func reload() {
-        self.webView.load(URLRequest(url: lastLoadedURL))
+        self.webView?.load(URLRequest(url: lastLoadedURL))
     }
 
     /// Manually switches the displayed Quotex chart symbol on explicit user tap in Watchlist mode.
-    /// Executes strictly inside `WKContentWorld.defaultClient` using editable selectors.
     public func switchDisplayedAsset(
         displayName: String,
         symbol: String,
         config: ProtocolConfig
     ) async -> Bool {
-        guard let scriptURL = Bundle.main.url(forResource: "AssetSwitchHelper", withExtension: "js"),
+        guard let webView,
+              let scriptURL = Bundle.main.url(forResource: "AssetSwitchHelper", withExtension: "js"),
               let helperSource = try? String(contentsOf: scriptURL, encoding: .utf8)
         else {
             return false
@@ -119,16 +132,18 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
             }
             return false
         } catch {
+            CrashAndErrorLogger.shared.log(.warning, category: "WebView", "Asset switch failed: \(error.localizedDescription)")
             return false
         }
     }
 
     public func teardown() {
-        webView.configuration.userContentController.removeScriptMessageHandler(
+        webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: "qxTelemetry",
             contentWorld: .page
         )
-        webView.navigationDelegate = nil
+        webView?.navigationDelegate = nil
+        webView?.uiDelegate = nil
         onPassiveEvents = nil
     }
 
@@ -214,7 +229,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
         }
     }
 
-    // MARK: - WKNavigationDelegate & Jetsam Recovery
+    // MARK: - WKNavigationDelegate
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
@@ -230,12 +245,36 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        CrashAndErrorLogger.shared.log(.warning, category: "WebView", "Navigation failed: \(error.localizedDescription)")
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+        let nsErr = error as NSError
+        if nsErr.code != NSURLErrorCancelled {
+            CrashAndErrorLogger.shared.log(.warning, category: "WebView", "Provisional nav error (\(nsErr.code)): \(error.localizedDescription)")
+        }
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         jetsamReloadCount += 1
         isConnected = false
+        CrashAndErrorLogger.shared.log(.warning, category: "WebView", "WebContent process terminated (Jetsam #\(jetsamReloadCount)) — reloading")
         webView.load(URLRequest(url: lastLoadedURL))
+    }
+
+    // MARK: - WKUIDelegate (Prevents popup navigation crashes inside Quotex)
+
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
     }
 
     @MainActor

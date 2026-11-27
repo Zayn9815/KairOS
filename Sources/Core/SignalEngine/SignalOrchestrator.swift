@@ -21,6 +21,40 @@ public struct PairLiveDiagnostics: Sendable, Equatable {
     public let updatedAt: TimeInterval
 }
 
+/// Unmistakable user-facing directional state displayed on the Split-Deck Signal Indicator.
+public enum LiveSignalAction: String, Sendable, Equatable {
+    case buy = "BUY ▲"
+    case sell = "SELL ▼"
+    case armingBuy = "ARM BUY"
+    case armingSell = "ARM SELL"
+    case wait = "WAIT"
+    case blocked = "BLOCKED"
+}
+
+/// Complete plain-English live signal readout surfaced on the Split-Deck HUD.
+/// Real-money mode ALWAYS stays locked behind the N>=200 + Holm-Bonferroni verified gate.
+/// On Demo accounts, when `showDemoLiveSignalPreview` is ON, live technical BUY/SELL signals
+/// display immediately while all shields (Pin-Risk, Toxic Radar, Crowd-Trap) remain active.
+public struct LiveSignalReadout: Sendable, Equatable {
+    public let action: LiveSignalAction
+    public let headline: String
+    public let subtitle: String
+    public let confidencePct: Int
+    public let recommendedExpiry: String
+    public let isDemoPreview: Bool
+    public let isVerifiedEdge: Bool
+
+    public static let initial = LiveSignalReadout(
+        action: .wait,
+        headline: "WAIT",
+        subtitle: "Open any Quotex chart to start scanning",
+        confidencePct: 0,
+        recommendedExpiry: "1m",
+        isDemoPreview: false,
+        isVerifiedEdge: false
+    )
+}
+
 /// Central `@MainActor @Observable` orchestration hub connecting passive Quotex telemetry,
 /// clock sync, fail-closed health watchdog, candle aggregators, Layer 0–4 v1.3 quant pipeline,
 /// shadow grading, isolated Demo/Real RiskGuards, PiP HUD, and Haptics/Voice feedback.
@@ -47,6 +81,8 @@ public final class SignalOrchestrator {
     public private(set) var latestConfirmedOrArmedSignal: SignalCandidate?
     public private(set) var stallReconnecting: Bool = false
     public private(set) var isAuthenticated: Bool = false
+    public private(set) var showDemoLiveSignalPreview: Bool = true
+    public private(set) var liveSignalReadout: LiveSignalReadout = .initial
 
     // MARK: - Dependencies
     private let marketDataStore: MarketDataStore
@@ -139,6 +175,9 @@ public final class SignalOrchestrator {
         if let pairs = try? await marketDataStore.loadSelectedPairs() {
             self.selectedPairs = pairs
         }
+        if let rawPreview = try? await marketDataStore.getMeta(.demoLiveSignalPreview) {
+            self.showDemoLiveSignalPreview = (rawPreview != "0")
+        }
         try? await demoRiskGuard.hydrate()
         try? await realRiskGuard.hydrate()
         await externalFeeds.setReferenceTickHandler { [weak self] tick in
@@ -149,7 +188,9 @@ public final class SignalOrchestrator {
         await externalFeeds.refreshMacroNewsIfNeeded()
         await rebuildActiveAggregators()
         await refreshRiskState()
+        recomputeLiveSignalReadout()
         startOneSecondHousekeepingTimer()
+        CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "SignalOrchestrator started (mode=\(scanMode.rawValue), demoPreview=\(showDemoLiveSignalPreview))")
     }
 
     public func reloadConfig(_ config: ProtocolConfig) async {
@@ -194,6 +235,13 @@ public final class SignalOrchestrator {
     }
 
     // MARK: - User Scan Selection & Settings Actions
+
+    public func setDemoLiveSignalPreview(_ enabled: Bool) async {
+        self.showDemoLiveSignalPreview = enabled
+        try? await marketDataStore.setMeta(.demoLiveSignalPreview, value: enabled ? "1" : "0")
+        recomputeLiveSignalReadout()
+        CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "Demo Live Signal Preview set to \(enabled)")
+    }
 
     public func setScanMode(_ mode: ScanMode) async {
         self.scanMode = mode
@@ -503,6 +551,9 @@ public final class SignalOrchestrator {
                 barsCollectedM5: m5Count,
                 updatedAt: tick.serverTimestamp
             )
+            if tick.symbol == activeChartSymbol {
+                recomputeLiveSignalReadout()
+            }
 
             // Persist & evaluate any newly closed candles
             if !closedBars.isEmpty {
@@ -1052,7 +1103,305 @@ public final class SignalOrchestrator {
     }
 
     private func pushHUDModelToPiP() {
+        recomputeLiveSignalReadout()
         pipCoordinator.updateModel(currentHUDRenderModel())
+    }
+
+    /// Computes the unmistakable Split-Deck BUY ▲ / SELL ▼ / ARMING / WAIT / BLOCKED readout.
+    /// - Real accounts NEVER bypass `promotionStatus == .realEligible` (N>=200 + Holm-Bonferroni).
+    /// - Demo accounts with `showDemoLiveSignalPreview == true` surface immediate technical BUY/SELL
+    ///   signals while still honoring Toxic Radar, Pin-Risk, Crowd-Trap Shield (>70%), and RiskGuard locks.
+    public func recomputeLiveSignalReadout() {
+        // 1. Fail-closed health & news & anti-tilt lockout gates
+        if case .signalsDisabled(let reason) = healthState {
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "BLOCKED",
+                subtitle: "Telemetry offline: \(reason)",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        switch riskState {
+        case .cooldownLocked(let anchor):
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "LOCKED",
+                subtitle: "Anti-Tilt 45m cooldown (\(anchor.reason.rawValue))",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        case .dailyStopLocked(let anchor):
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "DAILY STOP",
+                subtitle: "Daily stop active (\(anchor.reason.rawValue))",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        case .dailyProfitLocked(let anchor):
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "PROFIT LOCK",
+                subtitle: "Daily profit protected (\(anchor.reason.rawValue))",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        default:
+            break
+        }
+
+        if let news = activeNewsBlackout {
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "NEWS BLOCK",
+                subtitle: "\(news.currency) high-impact: \(news.title)",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // 2. Confirmed / Arming verified v1.3 signals take top priority
+        switch armingState {
+        case .confirmed(let sig, _):
+            let isCall = sig.direction == .call
+            liveSignalReadout = LiveSignalReadout(
+                action: isCall ? .buy : .sell,
+                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
+                subtitle: String(
+                    format: "Verified Edge • EV %+.1f%% • Enter at 00s (%@)",
+                    sig.expectedValue * 100.0,
+                    sig.bucket.expiryHorizon.displayLabel
+                ),
+                confidencePct: max(50, min(99, Int((sig.calibratedWinProb * 100.0).rounded()))),
+                recommendedExpiry: sig.bucket.expiryHorizon.displayLabel,
+                isDemoPreview: false,
+                isVerifiedEdge: true
+            )
+            return
+
+        case .arming(let cand, _):
+            let isCall = cand.direction == .call
+            liveSignalReadout = LiveSignalReadout(
+                action: isCall ? .armingBuy : .armingSell,
+                headline: isCall ? "READY: BUY ▲" : "READY: SELL ▼",
+                subtitle: "Arming for candle close • \(cand.bucket.expiryHorizon.displayLabel) expiry",
+                confidencePct: max(45, min(95, Int(cand.setupQualityScore.rounded()))),
+                recommendedExpiry: cand.bucket.expiryHorizon.displayLabel,
+                isDemoPreview: false,
+                isVerifiedEdge: true
+            )
+            return
+
+        default:
+            break
+        }
+
+        // 3. Active chart diagnostics
+        guard let diag = diagnosticsBySymbol[activeChartSymbol] else {
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait,
+                headline: "WAIT",
+                subtitle: bridgeController.isConnected
+                    ? "Listening to chart — tap or switch any pair"
+                    : "Connecting to Quotex live feed...",
+                confidencePct: 0,
+                recommendedExpiry: "1m",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // Check hard OTC & Pin-Risk shields so user clearly sees WHY Kairos blocks bad markets
+        if let toxic = diag.toxicReading, toxic.score >= 65.0 {
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked,
+                headline: "SKIP (TOXIC)",
+                subtitle: "OTC Toxic Radar \(Int(toxic.score))/100 — switch to a cleaner pair",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        if let regime = diag.regime, regime.isPinRiskBlocked {
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait,
+                headline: "WAIT (FLAT)",
+                subtitle: "Pin-Risk Kill-Switch active — market too flat for binary expiry",
+                confidencePct: 0,
+                recommendedExpiry: "—",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // 4. Real-money accounts stay strictly in Discipline Mode until N>=200 + Holm-Bonferroni
+        if !isDemoAccount {
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait,
+                headline: "DISCIPLINE",
+                subtitle: "Real mode requires N≥200 + Holm-Bonferroni verified edge",
+                confidencePct: 0,
+                recommendedExpiry: "1m",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // 5. Demo Live Signal Preview (ON by default on Demo, toggleable in Settings)
+        guard showDemoLiveSignalPreview else {
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait,
+                headline: "SCANNING",
+                subtitle: "Shadow grading (\(diag.barsCollectedM1) m1 bars) • Enable Demo Preview in Settings",
+                confidencePct: 0,
+                recommendedExpiry: "1m",
+                isDemoPreview: false,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // 5a. If full closed-bar v1.3 strategy candidate already triggered on this symbol, surface it
+        if let cand = diag.latestCandidate,
+           Date().timeIntervalSince1970 - cand.candleOpenTime <= Double(cand.bucket.signalTimeframe.rawValue * 2)
+        {
+            let isCall = cand.direction == .call
+            liveSignalReadout = LiveSignalReadout(
+                action: isCall ? .buy : .sell,
+                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
+                subtitle: "Demo Signal • Score \(Int(cand.setupQualityScore))/100 • Shadow N=\(cand.rollingBucketSampleCount)",
+                confidencePct: max(55, min(94, Int(cand.setupQualityScore.rounded()))),
+                recommendedExpiry: cand.bucket.expiryHorizon.displayLabel,
+                isDemoPreview: true,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        // 5b. Live tick-level EMA(5/12) + RSI(10) + OTC Crowd-Trap Shield preview during initial warmup
+        let prices = diag.recentCloses
+        guard prices.count >= 12 else {
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait,
+                headline: "WARMING UP",
+                subtitle: "Collecting live ticks (\(prices.count)/12) for \(diag.displayName)...",
+                confidencePct: 0,
+                recommendedExpiry: "1m",
+                isDemoPreview: true,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        let emaFast = VectorIndicators.ema(values: prices, period: 5)
+        let emaSlow = VectorIndicators.ema(values: prices, period: 12)
+        let rsiValues = VectorIndicators.rsi(closes: prices, period: 10)
+
+        guard let fast = emaFast.last,
+              let slow = emaSlow.last,
+              let rsi = rsiValues.last,
+              let prevPrice = prices.dropLast().last,
+              let lastPrice = prices.last
+        else {
+            return
+        }
+
+        let crowdCallRatio = crowdCallRatioBySymbol[diag.symbol]
+        let isOTC = (diag.marketKind == .otc)
+
+        let bullishMomentum = (fast > slow) && (rsi >= 53.0 && rsi <= 74.0) && (lastPrice >= prevPrice)
+        let bullishExhaustion = (rsi <= 27.0) && (lastPrice > prevPrice)
+        let bearishMomentum = (fast < slow) && (rsi >= 26.0 && rsi <= 47.0) && (lastPrice <= prevPrice)
+        let bearishExhaustion = (rsi >= 73.0) && (lastPrice < prevPrice)
+
+        if bullishMomentum || bullishExhaustion {
+            if isOTC, let callShare = crowdCallRatio, callShare > 0.70 {
+                liveSignalReadout = LiveSignalReadout(
+                    action: .wait,
+                    headline: "WAIT (CROWD)",
+                    subtitle: "OTC Crowd-Trap Shield blocked BUY (\(Int(callShare * 100))% retail in CALL)",
+                    confidencePct: 0,
+                    recommendedExpiry: "1m",
+                    isDemoPreview: true,
+                    isVerifiedEdge: false
+                )
+                return
+            }
+            let conf = bullishExhaustion ? 74 : min(82, max(60, Int((55.0 + (rsi - 50.0) * 1.1).rounded())))
+            liveSignalReadout = LiveSignalReadout(
+                action: .buy,
+                headline: "BUY ▲ (CALL)",
+                subtitle: bullishExhaustion
+                    ? String(format: "Demo Live Signal • Oversold Bounce (RSI %.0f)", rsi)
+                    : String(format: "Demo Live Signal • Bullish Flow (RSI %.0f • EMA5>12)", rsi),
+                confidencePct: conf,
+                recommendedExpiry: "1m",
+                isDemoPreview: true,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        if bearishMomentum || bearishExhaustion {
+            if isOTC, let callShare = crowdCallRatio, callShare < 0.30 {
+                liveSignalReadout = LiveSignalReadout(
+                    action: .wait,
+                    headline: "WAIT (CROWD)",
+                    subtitle: "OTC Crowd-Trap Shield blocked SELL (\(Int((1.0 - callShare) * 100))% retail in PUT)",
+                    confidencePct: 0,
+                    recommendedExpiry: "1m",
+                    isDemoPreview: true,
+                    isVerifiedEdge: false
+                )
+                return
+            }
+            let conf = bearishExhaustion ? 74 : min(82, max(60, Int((55.0 + (50.0 - rsi) * 1.1).rounded())))
+            liveSignalReadout = LiveSignalReadout(
+                action: .sell,
+                headline: "SELL ▼ (PUT)",
+                subtitle: bearishExhaustion
+                    ? String(format: "Demo Live Signal • Overbought Fade (RSI %.0f)", rsi)
+                    : String(format: "Demo Live Signal • Bearish Flow (RSI %.0f • EMA5<12)", rsi),
+                confidencePct: conf,
+                recommendedExpiry: "1m",
+                isDemoPreview: true,
+                isVerifiedEdge: false
+            )
+            return
+        }
+
+        liveSignalReadout = LiveSignalReadout(
+            action: .wait,
+            headline: "WAIT",
+            subtitle: String(format: "Neutral zone (RSI %.0f) • Waiting for clean setup", rsi),
+            confidencePct: 0,
+            recommendedExpiry: "1m",
+            isDemoPreview: true,
+            isVerifiedEdge: false
+        )
     }
 
     private static func prettyDisplayName(for symbol: String) -> String {

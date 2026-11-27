@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 public enum KairosTab: String, CaseIterable, Identifiable {
     case deck = "Deck"
@@ -20,16 +21,19 @@ public enum KairosTab: String, CaseIterable, Identifiable {
 
 /// Complete 4-tab Kairos root shell:
 /// - Persisted `FirstRunDisclosureView` gate.
-/// - Hidden app-lifetime PiP `AVSampleBufferDisplayLayer` host (never destroyed).
-/// - Single persistent Quotex `WKWebView` mounted behind all tabs (`SplitDeckView`).
-/// - Full live `ScannerDashboardView`, `StrategyLabView`, `LedgerRiskView`, `SettingsView`,
-///   and `ProtocolInspectorDrawer`.
+/// - Window-deferred hidden PiP `UIView` host (zero AVKit overhead until user taps Start PiP).
+/// - Single persistent Quotex `WKWebView` mounted behind all tabs (`SplitDeckView`) with strict
+///   tick-update isolation to prevent UIKit `UpdateCycle` crashes inside LiveContainer.
+/// - 1-tap Crash & Error Log viewer banner whenever a previous crash report was captured.
 public struct AppNavigationRoot: View {
     @Bindable public var container: KairosAppContainer
 
     @State private var selectedTab: KairosTab = .deck
     @State private var showSettings = false
     @State private var showProtocolInspector = false
+    @State private var showCrashLogs = false
+
+    private var crashLogger: CrashAndErrorLogger { CrashAndErrorLogger.shared }
 
     public init(container: KairosAppContainer) {
         self.container = container
@@ -37,8 +41,8 @@ public struct AppNavigationRoot: View {
 
     public var body: some View {
         ZStack {
-            // App-lifetime hidden PiP display layer host (keeps AVPictureInPictureController alive forever)
-            HiddenPiPHostView(hostView: container.pipCoordinator.hostContainerView)
+            // Plain lightweight hidden UIView mounted on the live UIWindow for lazy PiP attachment.
+            PiPDisplayHostRepresentable(pipCoordinator: container.pipCoordinator)
                 .frame(width: 48, height: 27)
                 .allowsHitTesting(false)
                 .opacity(0.01)
@@ -59,11 +63,19 @@ public struct AppNavigationRoot: View {
             }
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(container: container) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    showProtocolInspector = true
+            SettingsView(
+                container: container,
+                onOpenInspector: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showProtocolInspector = true
+                    }
+                },
+                onOpenCrashLogs: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showCrashLogs = true
+                    }
                 }
-            }
+            )
         }
         .sheet(isPresented: $showProtocolInspector) {
             ProtocolInspectorDrawer(
@@ -75,70 +87,132 @@ public struct AppNavigationRoot: View {
                 Task { await container.orchestrator.reloadConfig(updated) }
             }
         }
+        .sheet(isPresented: $showCrashLogs) {
+            CrashLogViewerView(thermalState: container.thermalMonitor.policy.state)
+        }
     }
 
     private var mainWorkspace: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                // Single persistent Split-Deck Quotex WKWebView always mounted behind non-Deck tabs
-                SplitDeckView(
-                    orchestrator: container.orchestrator,
-                    bridgeController: container.bridgeController,
-                    pipCoordinator: container.pipCoordinator,
-                    thermalState: container.thermalMonitor.policy.state,
-                    onOpenInspector: { showProtocolInspector = true },
-                    onOpenSettings: { showSettings = true }
-                )
-                .opacity(selectedTab == .deck ? 1.0 : 0.0)
-                .allowsHitTesting(selectedTab == .deck)
+        GeometryReader { _ in
+            VStack(spacing: 0) {
+                if crashLogger.hasUnreadCrashReport {
+                    crashAlertBanner
+                }
 
-                if selectedTab != .deck {
-                    ZStack {
-                        SapphireAtmosphereBackground(thermalState: container.thermalMonitor.policy.state)
-                        VStack(spacing: 0) {
-                            nonDeckHeaderBar
+                ZStack {
+                    // Single persistent Split-Deck Quotex WKWebView always mounted behind non-Deck tabs
+                    SplitDeckView(
+                        orchestrator: container.orchestrator,
+                        bridgeController: container.bridgeController,
+                        pipCoordinator: container.pipCoordinator,
+                        thermalState: container.thermalMonitor.policy.state,
+                        onOpenInspector: { showProtocolInspector = true },
+                        onOpenSettings: { showSettings = true },
+                        onOpenLogs: { showCrashLogs = true }
+                    )
+                    .opacity(selectedTab == .deck ? 1.0 : 0.0)
+                    .allowsHitTesting(selectedTab == .deck)
 
-                            switch selectedTab {
-                            case .scanner:
-                                ScannerDashboardView(
-                                    orchestrator: container.orchestrator,
-                                    marketDataStore: container.marketDataStore,
-                                    thermalMonitor: container.thermalMonitor,
-                                    intrabarMasterEnabled: container.activeProtocolConfig.enableExperimentalCurrentCandle
-                                )
-                            case .lab:
-                                StrategyLabView(
-                                    walkForwardEngine: container.walkForwardEngine,
-                                    shadowSignalStore: container.shadowSignalStore,
-                                    backupExportService: container.backupExportService,
-                                    orchestrator: container.orchestrator,
-                                    activeConfig: container.activeProtocolConfig,
-                                    thermalMonitor: container.thermalMonitor
-                                )
-                            case .ledger:
-                                LedgerRiskView(
-                                    orchestrator: container.orchestrator,
-                                    shadowSignalStore: container.shadowSignalStore,
-                                    realLedgerStore: container.realLedgerStore,
-                                    demoLedgerStore: container.demoLedgerStore,
-                                    thermalState: container.thermalMonitor.policy.state
-                                )
-                            case .deck:
-                                EmptyView()
+                    if selectedTab != .deck {
+                        ZStack {
+                            SapphireAtmosphereBackground(thermalState: container.thermalMonitor.policy.state)
+                            VStack(spacing: 0) {
+                                nonDeckHeaderBar
+
+                                switch selectedTab {
+                                case .scanner:
+                                    ScannerDashboardView(
+                                        orchestrator: container.orchestrator,
+                                        marketDataStore: container.marketDataStore,
+                                        thermalMonitor: container.thermalMonitor,
+                                        intrabarMasterEnabled: container.activeProtocolConfig.enableExperimentalCurrentCandle
+                                    )
+                                case .lab:
+                                    StrategyLabView(
+                                        walkForwardEngine: container.walkForwardEngine,
+                                        shadowSignalStore: container.shadowSignalStore,
+                                        backupExportService: container.backupExportService,
+                                        orchestrator: container.orchestrator,
+                                        activeConfig: container.activeProtocolConfig,
+                                        thermalMonitor: container.thermalMonitor
+                                    )
+                                case .ledger:
+                                    LedgerRiskView(
+                                        orchestrator: container.orchestrator,
+                                        shadowSignalStore: container.shadowSignalStore,
+                                        realLedgerStore: container.realLedgerStore,
+                                        demoLedgerStore: container.demoLedgerStore,
+                                        thermalState: container.thermalMonitor.policy.state
+                                    )
+                                case .deck:
+                                    EmptyView()
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            frostedBottomDock
+                frostedBottomDock
+            }
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+    }
+
+    private var crashAlertBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(ArcticGlassTheme.crimsonPut)
+            Text("Crash report captured from previous session")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            Button("View Log") {
+                showCrashLogs = true
+            }
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(ArcticGlassTheme.canvasTop)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(ArcticGlassTheme.crimsonPut))
+            .buttonStyle(.plain)
+
+            Button {
+                crashLogger.markCrashReportRead()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(ArcticGlassTheme.crimsonPut.opacity(0.24))
     }
 
     private var nonDeckHeaderBar: some View {
         HStack(spacing: 8) {
             KairosWordmarkView(subtitle: selectedTab.rawValue.uppercased())
             Spacer()
+
+            Button {
+                showCrashLogs = true
+            } label: {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(
+                        crashLogger.previousCrashReport != nil
+                            ? ArcticGlassTheme.crimsonPut
+                            : ArcticGlassTheme.arcticAmber
+                    )
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(ArcticGlassTheme.flatThermalSurface))
+                    .overlay(Circle().stroke(ArcticGlassTheme.specularHairlineGradient, lineWidth: 0.9))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Crash and Error Logs")
 
             Button {
                 showProtocolInspector = true
@@ -212,12 +286,20 @@ public struct AppNavigationRoot: View {
     }
 }
 
-private struct HiddenPiPHostView: UIViewRepresentable {
-    let hostView: UIView
+/// Creates a lightweight plain `UIView` strictly inside `makeUIView` (once `UIWindowScene` exists)
+/// and registers it with `PiPHUDCoordinator` without eagerly allocating `AVKit` controllers.
+private struct PiPDisplayHostRepresentable: UIViewRepresentable {
+    let pipCoordinator: PiPHUDCoordinator
 
     func makeUIView(context: Context) -> UIView {
-        hostView
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 48, height: 27))
+        host.backgroundColor = .clear
+        host.isUserInteractionEnabled = false
+        pipCoordinator.attachDisplayLayer(to: host)
+        return host
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        pipCoordinator.attachDisplayLayer(to: uiView)
+    }
 }

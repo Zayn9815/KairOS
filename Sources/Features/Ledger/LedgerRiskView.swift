@@ -76,9 +76,12 @@ public struct LedgerRiskView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(orchestrator.isDemoAccount ? "DEMO LEDGER (ledger_demo.sqlite)" : "REAL LEDGER (ledger_real.sqlite)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(orchestrator.isDemoAccount ? ArcticGlassTheme.arcticAmber : ArcticGlassTheme.mintCall)
+                        HStack(spacing: 4) {
+                            Text(orchestrator.isDemoAccount ? "DEMO LEDGER" : "REAL LEDGER")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(orchestrator.isDemoAccount ? ArcticGlassTheme.arcticAmber : ArcticGlassTheme.mintCall)
+                            InfoTipButton(topic: .antiTiltRisk, iconSize: 13)
+                        }
                         Text(String(format: "$%.2f", activeEquity))
                             .font(.system(size: 24, weight: .heavy, design: .rounded))
                             .monospacedDigit()
@@ -140,9 +143,10 @@ public struct LedgerRiskView: View {
     private var shadowCalibrationSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Shadow Signal Calibration (shadow_signals.sqlite)")
+                Text("Shadow Signal Calibration")
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundStyle(ArcticGlassTheme.textPrimary)
+                InfoTipButton(topic: .holmCalibration, iconSize: 14)
                 Spacer()
                 Button {
                     Task {

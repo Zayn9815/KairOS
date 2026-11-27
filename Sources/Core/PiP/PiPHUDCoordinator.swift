@@ -6,72 +6,145 @@ import Foundation
 import Observation
 import UIKit
 
-/// App-lifetime `@MainActor` Floating PiP HUD coordinator.
+/// Crash-proof, window-deferred, app-lifetime `@MainActor` Floating PiP HUD coordinator.
 ///
-/// iOS 26 Stability Invariants:
-/// - Holds `AVSampleBufferDisplayLayer`, `AVPictureInPictureController`, and
-///   `AVPictureInPictureController.ContentSource` strongly for the entire app lifetime.
-/// - NEVER sets `contentSource = nil` or destroys the layer on stop or restore (prevents
-///   iOS 26 `SEGV_ACCERR` restore crashes).
-/// - Uses an IOSurface-backed `CVPixelBufferPool` at `480 x 270` (strict 16:9).
-/// - Pumps at 0 Hz event-driven (+ 20s heartbeat) while idle and 1 Hz only during active countdowns.
-/// - Force-stops PiP & audio cleanly when thermal state reaches `.critical`.
+/// iOS 26 & LiveContainer Safety Guarantees:
+/// - NEVER constructs `UIView`, `AVSampleBufferDisplayLayer`, or `AVPictureInPictureController`
+///   inside `KairosApp.init()` before `UIWindowScene` exists!
+/// - Initializes lazily inside `attachDisplayLayer(to:)` once a real window-backed `UIView` is mounted.
+/// - ZERO private KVC calls (removed `controlsStyle` which can crash on iOS 26).
+/// - Enqueues an initial 480×270 frame before starting PiP and strictly verifies
+///   `isPictureInPicturePossible` before calling `startPictureInPicture()`.
+/// - Holds `AVSampleBufferDisplayLayer`, `AVPictureInPictureController`, and `ContentSource`
+///   strongly for the rest of the app lifetime (never nils `contentSource` or destroys layer).
 @MainActor
 @Observable
 public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
     public private(set) var isPiPActive: Bool = false
-    public private(set) var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
-    public private(set) var statusMessage: String = "PiP Standby"
+    public private(set) var isPiPSupported: Bool = false
+    public private(set) var isPiPPossible: Bool = false
+    public private(set) var statusMessage: String = "PiP Ready"
 
-    public let hostContainerView: UIView
-    private let displayLayer: AVSampleBufferDisplayLayer
+    private weak var hostView: UIView?
+    private var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var contentSource: AVPictureInPictureController.ContentSource?
+    private var possibleObservation: NSKeyValueObservation?
     private var pixelBufferPool: CVPixelBufferPool?
     private var heartbeatTimer: Timer?
     private var currentModel: HUDRenderModel?
     private var currentThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     private let audioCoordinator: AudioLifecycleCoordinator
+    private var isPipelineCreated = false
 
     public init(audioCoordinator: AudioLifecycleCoordinator) {
         self.audioCoordinator = audioCoordinator
-        self.hostContainerView = UIView(frame: CGRect(x: 0, y: 0, width: 48, height: 27))
-        self.hostContainerView.isUserInteractionEnabled = false
-        self.hostContainerView.alpha = 0.01
-
-        let layer = AVSampleBufferDisplayLayer()
-        layer.frame = CGRect(x: 0, y: 0, width: 48, height: 27)
-        layer.videoGravity = .resizeAspect
-        self.displayLayer = layer
-        self.hostContainerView.layer.addSublayer(layer)
-
         super.init()
+    }
 
-        setupPixelBufferPool()
-        setupPiPControllerIfSupported()
+    /// Called strictly from `UIViewRepresentable.makeUIView` once UIKit mounts the hidden host view.
+    /// Does NOT allocate `AVSampleBufferDisplayLayer` or `AVPictureInPictureController` until
+    /// the user explicitly taps "Start PiP", keeping Quotex `WKWebView` 100% isolated from AVKit.
+    public func attachDisplayLayer(to hostView: UIView) {
+        self.hostView = hostView
+        if let layer = displayLayer {
+            if layer.superlayer !== hostView.layer {
+                layer.removeFromSuperlayer()
+                hostView.layer.addSublayer(layer)
+            }
+            if !hostView.bounds.isEmpty {
+                layer.frame = hostView.bounds
+            }
+        }
+    }
+
+    private func ensurePiPPipelineAttachedOnWindow() -> Bool {
+        guard let hostView else {
+            statusMessage = "PiP host view not mounted yet"
+            return false
+        }
+        guard hostView.window != nil else {
+            statusMessage = "PiP waiting for active window"
+            return false
+        }
+        if !isPipelineCreated {
+            isPipelineCreated = true
+            isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
+            guard isPiPSupported else {
+                CrashAndErrorLogger.shared.log(.warning, category: "PiP", "AVPictureInPictureController.isPictureInPictureSupported() == false")
+                return false
+            }
+
+            let layer = AVSampleBufferDisplayLayer()
+            layer.frame = hostView.bounds.isEmpty ? CGRect(x: 0, y: 0, width: 48, height: 27) : hostView.bounds
+            layer.videoGravity = .resizeAspect
+            hostView.layer.addSublayer(layer)
+            self.displayLayer = layer
+
+            setupPixelBufferPool()
+            setupPiPControllerIfSupported(layer: layer)
+
+            let initialModel = currentModel ?? Self.defaultStandbyModel()
+            enqueueFrame(for: initialModel)
+            CrashAndErrorLogger.shared.log(.info, category: "PiP", "PiP pipeline initialized cleanly on live UIWindow")
+        }
+        return isPiPSupported && pipController != nil
     }
 
     public func startPiPIfReady() {
-        guard isPiPSupported else {
-            statusMessage = "PiP unsupported on this device"
-            return
-        }
         guard currentThermalState != .critical else {
-            statusMessage = "PiP disabled under Critical thermal state"
+            statusMessage = "PiP paused (Thermal Critical)"
             return
         }
 
         audioCoordinator.activateForPiP()
-        if let model = currentModel {
-            enqueueFrame(for: model)
+
+        guard ensurePiPPipelineAttachedOnWindow() else {
+            if !isPiPSupported {
+                statusMessage = "PiP unsupported in LiveContainer — use Split-Deck"
+            }
+            audioCoordinator.deactivateForForegroundOrPiPOff()
+            return
         }
-        if let controller = pipController, !controller.isPictureInPictureActive {
+
+        enqueueFrame(for: currentModel ?? Self.defaultStandbyModel())
+
+        guard let controller = pipController else {
+            statusMessage = "PiP controller unavailable"
+            audioCoordinator.deactivateForForegroundOrPiPOff()
+            return
+        }
+
+        if controller.isPictureInPictureActive {
+            isPiPActive = true
+            statusMessage = "PiP Active"
+            return
+        }
+
+        // Wait briefly if isPictureInPicturePossible hasn't flipped true immediately after priming
+        if controller.isPictureInPicturePossible {
             controller.startPictureInPicture()
+            statusMessage = "Starting PiP..."
+            CrashAndErrorLogger.shared.log(.info, category: "PiP", "startPictureInPicture() invoked")
+        } else {
+            statusMessage = "Priming PiP stream..."
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard let self, let ctrl = self.pipController else { return }
+                self.enqueueFrame(for: self.currentModel ?? Self.defaultStandbyModel())
+                if ctrl.isPictureInPicturePossible && !ctrl.isPictureInPictureActive {
+                    ctrl.startPictureInPicture()
+                    self.statusMessage = "Starting PiP..."
+                    CrashAndErrorLogger.shared.log(.info, category: "PiP", "startPictureInPicture() invoked after prime")
+                } else {
+                    self.statusMessage = "PiP blocked by LiveContainer/iOS — use Split-Deck"
+                    self.audioCoordinator.deactivateForForegroundOrPiPOff()
+                    CrashAndErrorLogger.shared.log(.warning, category: "PiP", "isPictureInPicturePossible remained false; PiP requires LiveContainer PiP entitlement or active background audio")
+                }
+            }
         }
-        reschedulePumpTimer()
     }
 
-    /// Stops PiP cleanly WITHOUT destroying the display layer or nilling `contentSource`.
     public func stopPiPWithoutDestroyingLayer() {
         if let controller = pipController, controller.isPictureInPictureActive {
             controller.stopPictureInPicture()
@@ -80,7 +153,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         heartbeatTimer = nil
         isPiPActive = false
         audioCoordinator.deactivateForForegroundOrPiPOff()
-        statusMessage = "PiP Stopped"
+        statusMessage = "PiP Standby"
     }
 
     public func updateModel(_ model: HUDRenderModel) {
@@ -101,7 +174,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         }
     }
 
-    // MARK: - Setup
+    // MARK: - Internal Setup
 
     private func setupPixelBufferPool() {
         let poolAttrs: [String: Any] = [
@@ -118,23 +191,24 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         self.pixelBufferPool = pool
     }
 
-    private func setupPiPControllerIfSupported() {
+    private func setupPiPControllerIfSupported(layer: AVSampleBufferDisplayLayer) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let source = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: displayLayer,
+            sampleBufferDisplayLayer: layer,
             playbackDelegate: self
         )
         let controller = AVPictureInPictureController(contentSource: source)
         controller.delegate = self
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
 
-        // Guarded KVC hides play/pause chrome for a clean telemetry HUD window
-        let selector = NSSelectorFromString("setControlsStyle:")
-        if controller.responds(to: selector) {
-            controller.setValue(1, forKey: "controlsStyle")
+        self.possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
+            let possible = ctrl.isPictureInPicturePossible
+            Task { @MainActor [weak self] in
+                self?.isPiPPossible = possible
+            }
         }
 
-        // Hold both strongly forever to prevent iOS 26 restore crashes
+        // Hold strongly for the full app lifetime (prevents iOS 26 restore crashes)
         self.contentSource = source
         self.pipController = controller
     }
@@ -151,14 +225,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             return false
         }()
 
-        // Thermal .serious forces 0 Hz event-only; otherwise 1 Hz during countdown, 20s heartbeat idle
-        let interval: TimeInterval
-        if currentThermalState == .serious {
-            interval = 20.0
-        } else {
-            interval = hasActiveCountdown ? 1.0 : 20.0
-        }
-
+        let interval: TimeInterval = (currentThermalState == .serious) ? 20.0 : (hasActiveCountdown ? 1.0 : 20.0)
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let model = self.currentModel else { return }
@@ -168,7 +235,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
     }
 
     private func enqueueFrame(for model: HUDRenderModel) {
-        guard let pool = pixelBufferPool else { return }
+        guard let layer = displayLayer, let pool = pixelBufferPool else { return }
         var pixelBufferOut: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut) == kCVReturnSuccess,
               let pixelBuffer = pixelBufferOut
@@ -210,14 +277,28 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             first[kCMSampleAttachmentKey_DisplayImmediately as String] = true
         }
 
-        if displayLayer.sampleBufferRenderer.status == .failed {
-            displayLayer.sampleBufferRenderer.flush()
+        if layer.sampleBufferRenderer.status == .failed {
+            layer.sampleBufferRenderer.flush()
         }
-        displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+        layer.sampleBufferRenderer.enqueue(sampleBuffer)
+    }
+
+    private static func defaultStandbyModel() -> HUDRenderModel {
+        HUDRenderModel(
+            accountIsDemo: true,
+            connectionIsLive: false,
+            healthState: .healthy,
+            scanMode: .focus,
+            scanningSummaryLabel: "Now scanning: Active Chart",
+            activeSymbol: "—",
+            activeTickSource: .sniffer,
+            armingState: .scanning,
+            riskState: .active(recommendedStakeFraction: 0),
+            countdownSeconds: nil,
+            expiryMismatchWarning: false
+        )
     }
 }
-
-// MARK: - AVPictureInPictureControllerDelegate & SampleBufferPlaybackDelegate
 
 extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
     public nonisolated func pictureInPictureController(
@@ -256,10 +337,24 @@ extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPi
         Task { @MainActor [weak self] in
             self?.isPiPActive = true
             self?.statusMessage = "PiP Active"
+            CrashAndErrorLogger.shared.log(.info, category: "PiP", "PiP started successfully")
             if let model = self?.currentModel {
                 self?.enqueueFrame(for: model)
             }
             self?.reschedulePumpTimer()
+        }
+    }
+
+    public nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        let msg = error.localizedDescription
+        Task { @MainActor [weak self] in
+            self?.isPiPActive = false
+            self?.statusMessage = "PiP failed: \(msg)"
+            self?.audioCoordinator.deactivateForForegroundOrPiPOff()
+            CrashAndErrorLogger.shared.log(.error, category: "PiP", "failedToStartPictureInPicture: \(msg)")
         }
     }
 
@@ -272,6 +367,7 @@ extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPi
             self?.heartbeatTimer = nil
             self?.audioCoordinator.deactivateForForegroundOrPiPOff()
             self?.statusMessage = "PiP Standby"
+            CrashAndErrorLogger.shared.log(.info, category: "PiP", "PiP stopped cleanly")
         }
     }
 }
