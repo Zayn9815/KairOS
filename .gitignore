@@ -1,0 +1,29 @@
+# Xcode & XcodeGen generated artifacts
+Kairos.xcodeproj/
+*.xcworkspace/
+!default.xcworkspace
+xcuserdata/
+*.xccheckout
+*.moved-aside
+DerivedData/
+build/
+.build/
+.swiftpm/
+
+# Packaging & Distribution
+*.ipa
+*.dSYM.zip
+*.dSYM
+Payload/
+
+# macOS & Editor junk
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# SQLite temporary files (if created locally during dev)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

@@ -1,0 +1,175 @@
+name: Build Unsigned Kairos IPA
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: kairos-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    name: Build, Test & Audit Kairos-unsigned.ipa
+    runs-on: macos-26
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode & Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate & Validate AppIcon Assets (CoreGraphics)
+        run: |
+          if [ -f Scripts/generate_app_icon.swift ]; then
+            swift Scripts/generate_app_icon.swift
+          fi
+          ICON_STD="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Standard.png"
+          test -f "$ICON_STD"
+          WIDTH=$(sips -g pixelWidth "$ICON_STD" | awk '/pixelWidth/{print $2}')
+          HEIGHT=$(sips -g pixelHeight "$ICON_STD" | awk '/pixelHeight/{print $2}')
+          ALPHA=$(sips -g hasAlpha "$ICON_STD" | awk '/hasAlpha/{print $2}')
+          echo "AppIcon-Standard.png -> ${WIDTH}x${HEIGHT}, hasAlpha=${ALPHA}"
+          test "$WIDTH" = "1024"
+          test "$HEIGHT" = "1024"
+          test "$ALPHA" = "no"
+
+      - name: Generate Xcode Project via XcodeGen
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Resolve SPM Dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Kairos.xcodeproj \
+            -scheme Kairos \
+            -clonedSourcePackagesDirPath build/SourcePackages
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in sorted(data.get('devices', {}).items(), reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devices:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((d['name'], d['udid']))
+          if not candidates:
+              sys.exit('No available iOS iPhone simulator found')
+          print(candidates[0][1])
+          ")
+          echo "Selected simulator UDID: ${SIM_UDID}"
+          xcodebuild test \
+            -project Kairos.xcodeproj \
+            -scheme Kairos \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -configuration Debug \
+            -derivedDataPath build/TestDerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build Unsigned Release Device Binary (iphoneos)
+        run: |
+          xcodebuild build \
+            -project Kairos.xcodeproj \
+            -scheme Kairos \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_BITCODE=NO
+
+      - name: LiveContainer Packaging Audit Gate & Unsigned IPA Assembly
+        run: |
+          set -euo pipefail
+          APP_SRC="build/DerivedData/Build/Products/Release-iphoneos/Kairos.app"
+          test -d "$APP_SRC"
+
+          rm -rf build/Payload build/Kairos-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_SRC" build/Payload/Kairos.app
+
+          APP_DST="build/Payload/Kairos.app"
+
+          # 1. Strip any code signature directories and provisioning profiles
+          find "$APP_DST" -name "_CodeSignature" -type d -prune -exec rm -rf {} +
+          find "$APP_DST" -name "embedded.mobileprovision" -type f -delete
+
+          # 2. Verify permanent CFBundleIdentifier
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DST/Info.plist")
+          echo "CFBundleIdentifier: $BUNDLE_ID"
+          if [ "$BUNDLE_ID" != "com.kairos.signal.ios" ]; then
+            echo "::error::Invalid CFBundleIdentifier '$BUNDLE_ID' (expected 'com.kairos.signal.ios')"
+            exit 1
+          fi
+
+          # 3. FAIL if PlugIns/ (iOS App Extensions) exists — breaks LiveContainer
+          if [ -d "$APP_DST/PlugIns" ]; then
+            echo "::error::LiveContainer Audit Failed: PlugIns/ directory must not exist in Kairos.app"
+            ls -la "$APP_DST/PlugIns"
+            exit 1
+          fi
+
+          # 4. FAIL if any .framework or .dylib exists deeper than 1 level under Frameworks/
+          if [ -d "$APP_DST/Frameworks" ]; then
+            NESTED=$(find "$APP_DST/Frameworks" -mindepth 2 \( -name "*.framework" -o -name "*.dylib" \))
+            if [ -n "$NESTED" ]; then
+              echo "::error::LiveContainer Audit Failed: Nested frameworks/dylibs detected (causes JIT-less errno=1):"
+              echo "$NESTED"
+              exit 1
+            fi
+            echo "Top-level Frameworks/ contents:"
+            ls -la "$APP_DST/Frameworks"
+          else
+            echo "Frameworks/ not present (fully statically linked single binary)."
+          fi
+
+          # 5. Verify required bundled resources exist
+          test -f "$APP_DST/WebSocketSniffer.js"
+          test -f "$APP_DST/Assets.car"
+
+          # 6. Zip Payload/Kairos.app into Kairos-unsigned.ipa
+          (cd build && zip -qry Kairos-unsigned.ipa Payload)
+          ls -lh build/Kairos-unsigned.ipa
+
+      - name: Upload Kairos-unsigned.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kairos-unsigned-ipa
+          path: build/Kairos-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
