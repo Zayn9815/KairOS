@@ -10,9 +10,9 @@ import Foundation
 /// - `depth/change` / `depth`: `[["ATOUSD_otc", 3]]` (0..100 integer or 0..1 fraction -> 0.0...1.0 CALL share)
 /// - `instruments/list`: validates structural integrity using hot-editable `ProtocolConfig` column indices.
 public actor QuotexFrameParser {
-    private var pendingBinaryEvents: [String] = []
+    private var pendingBinaryEventsBySocket: [Int: [String]] = [:]
     private var config: ProtocolConfig
-    private var lastPingSentMonotonicSec: Double?
+    private var lastPingSentBySocket: [Int: Double] = [:]
 
     public init(config: ProtocolConfig = .default) {
         self.config = config
@@ -22,38 +22,60 @@ public actor QuotexFrameParser {
         self.config = newConfig
     }
 
-    public func resetQueue() {
-        pendingBinaryEvents.removeAll(keepingCapacity: true)
+    public func resetQueue(for socketId: Int) {
+        pendingBinaryEventsBySocket.removeValue(forKey: socketId)
+        lastPingSentBySocket.removeValue(forKey: socketId)
     }
 
-    public func notePingSent(at monotonicSec: Double) {
-        lastPingSentMonotonicSec = monotonicSec
+    public func resetAllQueues() {
+        pendingBinaryEventsBySocket.removeAll(keepingCapacity: true)
+        lastPingSentBySocket.removeAll(keepingCapacity: true)
+    }
+
+    public func resetQueue() {
+        resetAllQueues()
+    }
+
+    public func notePingSent(at monotonicSec: Double, socketId: Int = 0) {
+        lastPingSentBySocket[socketId] = monotonicSec
+    }
+
+    /// Pops one pending binary header when an oversized (> 512 KB) binary frame is truncated in JS
+    /// so subsequent `45N-` frames on the same socket never desynchronize.
+    public func consumeTruncatedBinaryFrame(socketId: Int = 0) -> [QXPassiveEvent] {
+        guard var queue = pendingBinaryEventsBySocket[socketId], !queue.isEmpty else {
+            return []
+        }
+        let dropped = queue.removeFirst()
+        pendingBinaryEventsBySocket[socketId] = queue
+        return [.parseAnomaly(eventName: dropped, detail: "Binary payload exceeded 512 KB limit and was skipped")]
     }
 
     // MARK: - Text Frame Ingestion
 
-    public func parseTextFrame(_ text: String, monotonicArrivalSec: Double) -> [QXPassiveEvent] {
+    public func parseTextFrame(_ text: String, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         // Engine.IO pong ("3")
         if trimmed == "3" {
-            if let sent = lastPingSentMonotonicSec {
+            if let sent = lastPingSentBySocket.removeValue(forKey: socketId) {
                 let rtt = max(0.0, monotonicArrivalSec - sent)
-                lastPingSentMonotonicSec = nil
                 return [.engineIOPong(rttSeconds: rtt)]
             }
             return []
         }
 
-        // Socket.IO binary header: 451-["eventName",{"_placeholder":true,"num":0}]
-        if trimmed.hasPrefix("451-") {
-            if let eventName = Self.extractBinaryHeaderEventName(from: trimmed) {
-                pendingBinaryEvents.append(eventName)
-                if pendingBinaryEvents.count > 64 {
-                    pendingBinaryEvents.removeFirst(pendingBinaryEvents.count - 64)
-                }
+        // Socket.IO binary header: 45N-["eventName",{"_placeholder":true,"num":0},...]
+        if let header = Self.extractBinaryHeader(from: trimmed) {
+            var queue = pendingBinaryEventsBySocket[socketId] ?? []
+            for _ in 0..<header.attachmentCount {
+                queue.append(header.eventName)
             }
+            if queue.count > 128 {
+                queue.removeFirst(queue.count - 128)
+            }
+            pendingBinaryEventsBySocket[socketId] = queue
             return []
         }
 
@@ -73,13 +95,14 @@ public actor QuotexFrameParser {
         return []
     }
 
-    // MARK: - Binary Frame Ingestion (FIFO 451- Binding)
+    // MARK: - Binary Frame Ingestion (FIFO 45N- Binding)
 
-    public func parseBinaryFrame(_ rawData: Data, monotonicArrivalSec: Double) -> [QXPassiveEvent] {
-        guard !pendingBinaryEvents.isEmpty else {
+    public func parseBinaryFrame(_ rawData: Data, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
+        guard var queue = pendingBinaryEventsBySocket[socketId], !queue.isEmpty else {
             return []
         }
-        let eventName = pendingBinaryEvents.removeFirst()
+        let eventName = queue.removeFirst()
+        pendingBinaryEventsBySocket[socketId] = queue
 
         // Strip Socket.IO leading 0x04 binary attachment marker if present
         let jsonData: Data
@@ -96,11 +119,12 @@ public actor QuotexFrameParser {
         return dispatchEvent(name: eventName, payload: parsed, monotonicArrivalSec: monotonicArrivalSec)
     }
 
-    public func parseBinaryBase64(_ base64: String, monotonicArrivalSec: Double) -> [QXPassiveEvent] {
+    public func parseBinaryBase64(_ base64: String, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
         guard let data = Data(base64Encoded: base64) else {
+            _ = consumeTruncatedBinaryFrame(socketId: socketId)
             return [.parseAnomaly(eventName: "binary_base64", detail: "Invalid base64 binary frame")]
         }
-        return parseBinaryFrame(data, monotonicArrivalSec: monotonicArrivalSec)
+        return parseBinaryFrame(data, monotonicArrivalSec: monotonicArrivalSec, socketId: socketId)
     }
 
     // MARK: - Event Dispatch
@@ -364,8 +388,10 @@ public actor QuotexFrameParser {
         guard let symbol = (dict["asset"] as? String) ?? (dict["symbol"] as? String), !symbol.isEmpty else {
             return []
         }
-        let periodSec = Self.asInt(dict["period"] ?? dict["timeframe"]) ?? 60
-        let timeframe = Timeframe(rawValue: periodSec) ?? .m1
+        let periodSec = Self.asInt(dict["period"] ?? dict["timeframe"]) ?? -1
+        guard let timeframe = Timeframe(rawValue: periodSec) else {
+            return []
+        }
         let index = Int64(Self.asDouble(dict["index"]) ?? 0)
 
         let rawBars = (dict["candles"] as? [Any])
@@ -373,42 +399,94 @@ public actor QuotexFrameParser {
             ?? (dict["data"] as? [Any])
             ?? []
 
-        let nowEpoch = Date().timeIntervalSince1970
-        var candles: [ClosedCandle] = []
-        candles.reserveCapacity(rawBars.count)
+        // First pass: extract numeric array rows to auto-detect [t, o, h, l, c] vs [t, o, c, h, l]
+        // at the chunk level across non-doji rows before decoding.
+        var arrayRows: [(ts: Double, v1: Double, v2: Double, v3: Double, v4: Double)] = []
+        arrayRows.reserveCapacity(rawBars.count)
+
+        var scoreOHLC = 0
+        var scoreOCHL = 0
+        let eps = 1e-12
 
         for entry in rawBars {
             if let arr = entry as? [Any], arr.count >= 5,
                let ts = Self.asDouble(arr[0]),
-               let open = Self.asDouble(arr[1]),
-               let close = Self.asDouble(arr[2]),
-               let high = Self.asDouble(arr[3]),
-               let low = Self.asDouble(arr[4])
+               let v1 = Self.asDouble(arr[1]),
+               let v2 = Self.asDouble(arr[2]),
+               let v3 = Self.asDouble(arr[3]),
+               let v4 = Self.asDouble(arr[4]),
+               ts.isFinite, v1.isFinite, v2.isFinite, v3.isFinite, v4.isFinite,
+               v1 > 0, v2 > 0, v3 > 0, v4 > 0
             {
-                let normTS = ts > 1e12 ? ts / 1000.0 : ts
-                // Only persist strictly closed bars
-                guard normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
-                let realHigh = max(open, close, high, low)
-                let realLow = min(open, close, high, low)
-                candles.append(
-                    ClosedCandle(
-                        symbol: symbol,
-                        timeframe: timeframe,
-                        openTime: normTS,
-                        open: open,
-                        high: realHigh,
-                        low: realLow,
-                        close: close,
-                        payoutPct: nil,
-                        payoutSource: .syntheticFallback
-                    )
+                arrayRows.append((ts, v1, v2, v3, v4))
+                // Score only non-doji rows where high/low/close differ meaningfully
+                let minV = min(v1, v2, v3, v4)
+                let maxV = max(v1, v2, v3, v4)
+                guard maxV - minV > eps else { continue }
+
+                // Hypothesis A: [t, o, h, l, c] -> o=v1, h=v2, l=v3, c=v4
+                if abs(v1 - v4) > eps {
+                    if v2 >= max(v1, v4) - eps && v3 <= min(v1, v4) + eps && v2 >= v3 - eps {
+                        scoreOHLC += 1
+                    }
+                }
+                // Hypothesis B: [t, o, c, h, l] -> o=v1, c=v2, h=v3, l=v4
+                if abs(v1 - v2) > eps {
+                    if v3 >= max(v1, v2) - eps && v4 <= min(v1, v2) + eps && v3 >= v4 - eps {
+                        scoreOCHL += 1
+                    }
+                }
+            }
+        }
+
+        let useOHLCLayout = scoreOHLC > scoreOCHL
+        let nowEpoch = Date().timeIntervalSince1970
+        var candles: [ClosedCandle] = []
+        candles.reserveCapacity(rawBars.count)
+
+        for row in arrayRows {
+            let normTS = row.ts > 1e12 ? row.ts / 1000.0 : row.ts
+            // Only persist strictly closed bars
+            guard normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
+
+            let open = row.v1
+            let close: Double
+            let rawHigh: Double
+            let rawLow: Double
+            if useOHLCLayout {
+                rawHigh = row.v2
+                rawLow = row.v3
+                close = row.v4
+            } else {
+                close = row.v2
+                rawHigh = row.v3
+                rawLow = row.v4
+            }
+            let realHigh = max(open, close, rawHigh, rawLow)
+            let realLow = min(open, close, rawHigh, rawLow)
+            candles.append(
+                ClosedCandle(
+                    symbol: symbol,
+                    timeframe: timeframe,
+                    openTime: normTS,
+                    open: open,
+                    high: realHigh,
+                    low: realLow,
+                    close: close,
+                    payoutPct: nil,
+                    payoutSource: .syntheticFallback
                 )
-            } else if let obj = entry as? [String: Any],
-                      let ts = Self.asDouble(obj["time"] ?? obj["openTime"]),
-                      let open = Self.asDouble(obj["open"]),
-                      let high = Self.asDouble(obj["high"]),
-                      let low = Self.asDouble(obj["low"]),
-                      let close = Self.asDouble(obj["close"])
+            )
+        }
+
+        for entry in rawBars {
+            if let obj = entry as? [String: Any],
+               let ts = Self.asDouble(obj["time"] ?? obj["openTime"]),
+               let open = Self.asDouble(obj["open"]),
+               let high = Self.asDouble(obj["high"]),
+               let low = Self.asDouble(obj["low"]),
+               let close = Self.asDouble(obj["close"]),
+               ts.isFinite, open > 0, high > 0, low > 0, close > 0
             {
                 let normTS = ts > 1e12 ? ts / 1000.0 : ts
                 guard normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
@@ -495,16 +573,28 @@ public actor QuotexFrameParser {
 
     // MARK: - Utilities
 
-    private static func extractBinaryHeaderEventName(from header: String) -> String? {
-        guard let bracketIdx = header.firstIndex(of: "[") else { return nil }
-        let jsonStr = String(header[bracketIdx...])
-        guard let data = jsonStr.data(using: .utf8),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              let name = arr.first as? String
+    private static func extractBinaryHeader(from header: String) -> (attachmentCount: Int, eventName: String)? {
+        guard header.hasPrefix("45") else { return nil }
+        let after45 = header.dropFirst(2)
+        guard let dashIdx = after45.firstIndex(of: "-") else { return nil }
+        let digits = after45[..<dashIdx]
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+              let count = Int(digits), count >= 1
         else {
             return nil
         }
-        return name
+
+        let remainder = after45[after45.index(after: dashIdx)...]
+        guard let bracketIdx = remainder.firstIndex(of: "[") else { return nil }
+        let jsonStr = String(remainder[bracketIdx...])
+        guard let data = jsonStr.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              let name = arr.first as? String,
+              !name.isEmpty
+        else {
+            return nil
+        }
+        return (attachmentCount: min(count, 16), eventName: name)
     }
 
     private static func asDouble(_ value: Any?) -> Double? {

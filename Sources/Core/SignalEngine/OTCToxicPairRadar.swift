@@ -16,7 +16,7 @@ public enum OTCToxicPairRadar {
     public static let toxicAutoSkipThreshold = 65.0
     public static let payoutCompressionFloorScore = 75.0
     public static let payoutCompressionDropPoints = 5.0
-    public static let otcMinimumPayoutPct = 82.0
+    public static let otcMinimumPayoutPct = 80.0
 
     public static func evaluate(
         symbol: String,
@@ -24,7 +24,8 @@ public enum OTCToxicPairRadar {
         chop14: Double,
         tickJitterCV: Double,
         currentTurboPayoutPct: Double,
-        recentPayoutCapturesLast10m: [PayoutCaptureSample]
+        recentPayoutCapturesLast10m: [PayoutCaptureSample],
+        minPayoutRatio: Double? = nil
     ) -> ToxicRadarReading {
         let recent = Array(candles.suffix(30))
 
@@ -72,11 +73,17 @@ public enum OTCToxicPairRadar {
             + 0.15 * normJitter
         )
 
-        // Payout-Compression Override: >= 5 pt drop in 10 minutes OR turboPayoutPct < 82%
+        // Payout-Compression Override: >= 5 pt drop in 10 minutes OR turboPayoutPct < floor (default 80%)
+        let minFloorPct: Double
+        if let ratio = minPayoutRatio, ratio.isFinite {
+            minFloorPct = max(70.0, min(95.0, ratio * 100.0))
+        } else {
+            minFloorPct = otcMinimumPayoutPct
+        }
         let maxRecent10mPayout = recentPayoutCapturesLast10m.map(\.turboPayoutPct).max() ?? currentTurboPayoutPct
         let dropPoints = maxRecent10mPayout - currentTurboPayoutPct
         let payoutCompressionTriggered = (dropPoints >= payoutCompressionDropPoints)
-            || (currentTurboPayoutPct < otcMinimumPayoutPct)
+            || (currentTurboPayoutPct < minFloorPct)
 
         if payoutCompressionTriggered {
             composite = max(composite, payoutCompressionFloorScore)

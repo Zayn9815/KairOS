@@ -22,18 +22,74 @@ public struct TechnicalSetupProposal: Sendable, Equatable {
 ///    `High[3] == Highest(High, 7)`, ATR-normalized FVG `> 0.35 * ATR(14)`, ATR-normalized
 ///    Liquidity Sweep `> 0.25 * ATR(14)` + reclaim, Discount/Premium zone, quality >= 75/100).
 public enum LiveStrategyEngine {
+    public static func evaluateConfluence(
+        symbol: String,
+        candles: [ClosedCandle],
+        timeframe: Timeframe,
+        htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
+        recentTicks: [RawTick] = [],
+        requestedExpiry: ExpiryHorizon = .s60,
+        serverNow: TimeInterval? = nil,
+        liveNewsShockVeto: String? = nil
+    ) -> ConfluenceEvaluation {
+        OrthogonalConfluenceEngine.evaluate(
+            symbol: symbol,
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: .live,
+            htfCandlesByTimeframe: htfCandlesByTimeframe,
+            recentTicks: recentTicks,
+            requestedExpiry: requestedExpiry,
+            serverNow: serverNow,
+            liveNewsShockVeto: liveNewsShockVeto
+        )
+    }
+
     public static func evaluate(
         candles: [ClosedCandle],
         timeframe: Timeframe,
         regime: RegimeSnapshot,
         higherTimeframeCandles30m: [ClosedCandle] = [],
-        expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator()
+        expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator(),
+        htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
+        recentTicks: [RawTick] = [],
+        liveNewsShockVeto: String? = nil
     ) -> TechnicalSetupProposal? {
         guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
         guard regime.session != .rolloverBlackout else { return nil }
 
+        var mergedHTF = htfCandlesByTimeframe
+        if !higherTimeframeCandles30m.isEmpty && mergedHTF[.m30] == nil {
+            mergedHTF[.m30] = higherTimeframeCandles30m
+        }
+        let symbol = candles.last?.symbol ?? ""
+        let conf = OrthogonalConfluenceEngine.evaluate(
+            symbol: symbol,
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: .live,
+            htfCandlesByTimeframe: mergedHTF,
+            recentTicks: recentTicks,
+            requestedExpiry: timeframe.isUltraShortManualOnly ? (timeframe == .s5 ? .s5 : .s30) : .s300,
+            liveNewsShockVeto: liveNewsShockVeto
+        )
+        if let dir = conf.direction, let strat = conf.primaryStrategyID {
+            let labels = conf.alignedItems.map(\.label).joined(separator: " • ")
+            return TechnicalSetupProposal(
+                strategyID: strat,
+                direction: dir,
+                desiredExpiry: conf.desiredExpiry,
+                setupQualityScore: Double(conf.confluencePct),
+                hasConfirmedSweepReclaimWick: conf.hasConfirmedSweepReclaimWick,
+                rationale: "\(conf.tier?.displayLabel ?? "HIGH") (\(conf.confluencePct)%) • \(labels)"
+            )
+        }
+
         switch timeframe {
-        case .m1, .m5:
+        case .s5, .s30:
+            return nil
+
+        case .m1, .m2, .m3, .m5, .m10:
             // Counter-trend reversals are hard-blocked in trending regimes!
             if regime.regime == .meanReverting {
                 return evaluateMeanReversion1m5m(

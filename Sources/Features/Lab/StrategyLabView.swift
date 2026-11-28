@@ -399,6 +399,12 @@ public struct StrategyLabView: View {
         case .liveStructural30m1h: return "Live SMC Structural (30m/1h)"
         case .otcExhaustion1m5m: return "OTC Exhaustion Fade (1m/5m)"
         case .otcDriftContinuation1m5m: return "OTC Drift Continuation (1m/5m)"
+        case .s1QuantMeanReversion: return "S1 Quant Mean-Reversion"
+        case .s2DynamicSRRejection: return "S2 Dynamic S/R Rejection"
+        case .s3HTFMomentumPullback: return "S3 HTF Momentum Pullback"
+        case .s4SqueezeBreakout: return "S4 Squeeze Breakout"
+        case .s5OTCRoundExhaustion: return "S5 OTC Round Exhaustion"
+        case .s6MicrostructureSpot: return "S6 Microstructure Spot (5s/30s)"
         }
     }
 }

@@ -173,6 +173,14 @@ public enum HUDGraphicsRenderer {
         let amber = UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 1)
 
         switch model.armingState {
+        case .lockedSignal(let sig):
+            let dir = sig.direction == .call ? "CALL ▲" : "PUT ▼"
+            let col: UIColor = sig.safeMargin.isTerminal
+                ? amber
+                : (sig.direction == .call ? mint : crimson)
+            let payout = Int((sig.payoutDecimal * 100.0).rounded())
+            let sub = "\(sig.displayName) • \(sig.expiryHorizon.displayLabel) • \(sig.tier.displayLabel) \(sig.confluencePct)% • \(payout)%"
+            return (dir, col, sub, sig.entryMode == .currentCandle)
         case .confirmed(let signal, _):
             let dir = signal.direction == .call ? "CALL ▲" : "PUT ▼"
             let col = signal.direction == .call ? mint : crimson
@@ -192,10 +200,24 @@ public enum HUDGraphicsRenderer {
                 "\(candidate.displayName) • \(candidate.bucket.expiryHorizon.displayLabel) • Q:\(Int(candidate.setupQualityScore))",
                 candidate.requiresIntrabarWarning
             )
+        case .loadingHistory(let loaded, let target):
+            return ("LOADING", cyan, "Chart history \(loaded)/\(target) bars", false)
+        case .autoScrolling(let attempt):
+            return ("SCROLLING", cyan, "Auto-loading chart history (burst \(attempt))", false)
+        case .manualScrollRequired(let loaded, let target):
+            return ("SCROLL", amber, "Drag chart left (\(loaded)/\(target) bars)", false)
+        case .scanningPhase(let phase):
+            return ("SCANNING", cyan, phase.displayLabel, false)
+        case .noSignalFound(let reason):
+            return ("NO SIGNAL", cyan, String(reason.displayLabel.prefix(46)), false)
+        case .blocked(let reason):
+            return ("BLOCKED", crimson, String(reason.displayLabel.prefix(46)), false)
         case .disciplineTelemetryOnly(let reason):
             return ("DISCIPLINE", cyan, String(reason.prefix(46)), false)
         case .aborted(let symbol, let reason):
             return ("SKIPPED", amber, "\(symbol): \(reason)", false)
+        case .idle:
+            return ("READY", cyan, "Open any chart or tap Scan", false)
         case .scanning:
             return ("SCANNING", cyan, "Waiting for calibrated regime setup", false)
         }

@@ -109,6 +109,8 @@ public actor WalkForwardEngine {
         var missingCheckpointsCount = 0
         var totalCandidateBarsChecked = 0
 
+        let htfSynth = HTFSynthesizer()
+
         for (_, rawCandles) in candlesBySymbol.sorted(by: { $0.key < $1.key }) {
             guard rawCandles.count >= 240 else { continue }
             let total = rawCandles.count
@@ -128,13 +130,26 @@ public actor WalkForwardEngine {
                     )
                     guard !regime.isPinRiskBlocked else { continue }
 
+                    let htfMap: [Timeframe: [ClosedCandle]]
+                    if config.signalTimeframe == .m1 {
+                        let bundle = htfSynth.synthesizeStandardHTFs(
+                            symbol: rawCandles[idx].symbol,
+                            m1Bars: prefix,
+                            serverNow: rawCandles[idx].openTime + Double(config.signalTimeframe.rawValue)
+                        )
+                        htfMap = bundle.barsByTimeframe
+                    } else {
+                        htfMap = [:]
+                    }
+
                     let proposal: TechnicalSetupProposal?
                     switch config.pooledKey.marketKind {
                     case .live:
                         proposal = LiveStrategyEngine.evaluate(
                             candles: prefix,
                             timeframe: config.signalTimeframe,
-                            regime: regime
+                            regime: regime,
+                            htfCandlesByTimeframe: htfMap
                         )
                     case .otc:
                         let toxic = OTCToxicPairRadar.evaluate(
@@ -159,7 +174,8 @@ public actor WalkForwardEngine {
                             timeframe: config.signalTimeframe,
                             regime: regime,
                             toxicReading: toxic,
-                            crowdTrapReading: crowd
+                            crowdTrapReading: crowd,
+                            htfCandlesByTimeframe: htfMap
                         )
                     }
 
@@ -277,7 +293,7 @@ public actor WalkForwardEngine {
             meanBlockLength: config.meanBlockLength
         )
 
-        let requiredLagEV: Double = (effectiveHorizon == .s60) ? 0.025 : 0.020
+        let requiredLagEV: Double = StatisticalCalibration.normalMinEV
         let actualLagEV = evByTapLag[benchmarkLag] ?? -1.0
         let passesGate = nonTieAtBenchmark >= Self.minimumOOSTrades
             && actualLagEV >= requiredLagEV

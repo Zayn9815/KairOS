@@ -47,7 +47,7 @@ public actor DeepHistoryPaginator {
             }
 
             // Resample from verified local 1m candles first (zero network overhead)
-            if tf != .m1 {
+            if tf.rawValue > Timeframe.m1.rawValue {
                 if let m1Bars = try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: .m1, limit: 25_000),
                    !m1Bars.isEmpty
                 {
@@ -85,8 +85,13 @@ public actor DeepHistoryPaginator {
 
     public static func defaultOffsetSeconds(for timeframe: Timeframe) -> Int {
         switch timeframe {
-        case .m1: return 3600
+        case .s5: return 600
+        case .s30: return 1_800
+        case .m1: return 3_600
+        case .m2: return 7_200
+        case .m3: return 10_800
         case .m5: return 15_000
+        case .m10: return 30_000
         case .m30: return 90_000
         case .h1: return 180_000
         }
@@ -94,7 +99,7 @@ public actor DeepHistoryPaginator {
 
     /// Deterministically resamples chronological 1m closed candles into a higher timeframe bucket.
     public static func resampleM1Candles(_ m1Bars: [ClosedCandle], into target: Timeframe) -> [ClosedCandle] {
-        guard target != .m1, !m1Bars.isEmpty else { return [] }
+        guard target.rawValue > Timeframe.m1.rawValue, !m1Bars.isEmpty else { return [] }
         let bucketWidth = TimeInterval(target.rawValue)
         let requiredM1Count = target.rawValue / 60
 

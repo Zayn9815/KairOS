@@ -51,13 +51,17 @@ public enum RegimeClassifier {
             )
         }
 
-        // Use trailing 200 bars (strictly causal suffix) for H(2) and Lo-MacKinlay VR(4)/Z*(4)
         let evalWindow = Array(candles.suffix(Self.minimumBarsForFullConfidence))
         let closes = evalWindow.map(\.close)
+        let contiguousCloses = ContiguousArray(closes)
 
-        let hurst = variogramHurstH2(closes: closes)
-        let (vr4, zStar4) = loMacKinlayVR4(closes: closes)
+        let dfa = QuantMathEngine.dfa1Hurst(closes: contiguousCloses)
+        let vrSummary = QuantMathEngine.loMacKinlayMultiLag(closes: contiguousCloses)
+        let hurst = dfa.isWarmedUp ? dfa.hurst : variogramHurstH2(closes: closes)
+        let vr4 = vrSummary.vr4
+        let zStar4 = vrSummary.zStar4
         let chop14 = dreissChoppiness14(candles: evalWindow)
+        let volRegime = QuantMathEngine.garmanKlassVolatilityRegime(candles: evalWindow)
 
         // Causal 2-State Kalman Filter across full prefix so state at t is strictly prefix-invariant
         let allCloses = candles.map(\.close)
@@ -66,39 +70,66 @@ public enum RegimeClassifier {
 
         // 50-bar Ornstein-Uhlenbeck AR(1) OLS regression on deviations y_t = close_t - kalmanLevel_t
         let ou = fitOUHalfLife(closes: allCloses, kalmanSeries: kalmanSeries, window: Self.ouRegressionWindow)
+        let logOU = QuantMathEngine.ouHalfLifeLogPrices(closes: ContiguousArray(allCloses), timeframe: timeframe)
+        let effectiveOUHalfLife = ou.halfLifeBars ?? logOU.halfLifeBars
 
         let zThreshold = (marketKind == .live) ? 1.65 : 1.50
         let regime: MarketRegime
-        if candles.count < Self.minimumBarsForFullConfidence {
-            // Warm-up safety: block live execution until >= 200 bars while still exposing live telemetry
+        let isWarmupPhase = candles.count >= 35 && !dfa.isWarmedUp
+
+        if candles.count < 35 || volRegime.isVolatilityKillSwitch {
             regime = .chopOrRandomWalk
-        } else if chop14 > 61.8 || (hurst >= 0.45 && hurst <= 0.55) {
-            regime = .chopOrRandomWalk
-        } else if hurst > 0.55 && zStar4 > zThreshold && chop14 < 50.0 {
-            regime = .trending
-        } else if hurst < 0.45 && zStar4 < -zThreshold && chop14 <= 61.8 {
-            regime = .meanReverting
+        } else if isWarmupPhase {
+            // 35 <= N <= 64: bypass DFA Hurst [0.45, 0.55] Random-Walk veto;
+            // classify causally via Z*(2)/Z*(4) + CHOP(14) + OU with 0.75 warmup weight.
+            let strongTrendZ = (vrSummary.zStar2 > zThreshold || zStar4 > zThreshold)
+            let strongMeanRevZ = (vrSummary.zStar2 < -zThreshold || zStar4 < -zThreshold)
+            if chop14 > 61.8 {
+                regime = .chopOrRandomWalk
+            } else if strongTrendZ && chop14 < 50.0 {
+                regime = .trending
+            } else if strongMeanRevZ && !volRegime.isMeanReversionVetoed && chop14 <= 61.8
+                && (effectiveOUHalfLife == nil || (effectiveOUHalfLife ?? 99.0) <= 10.0)
+            {
+                regime = .meanReverting
+            } else {
+                regime = .chopOrRandomWalk
+            }
         } else {
-            regime = .chopOrRandomWalk
+            // Full DFA-1 warmed-up classification (N >= 65)
+            if chop14 > 61.8 || (dfa.hurst >= 0.45 && dfa.hurst <= 0.55) {
+                regime = .chopOrRandomWalk
+            } else if dfa.hurst > 0.55 && (zStar4 > zThreshold || vrSummary.zStar2 > zThreshold) && chop14 < 50.0 {
+                regime = .trending
+            } else if dfa.hurst < 0.45
+                && (zStar4 < -zThreshold || vrSummary.zStar2 < -zThreshold)
+                && !volRegime.isMeanReversionVetoed
+                && chop14 <= 61.8
+            {
+                regime = .meanReverting
+            } else {
+                regime = .chopOrRandomWalk
+            }
         }
 
-        let regimeWeight: Double
+        let baseWeight: Double
         switch regime {
         case .trending:
-            regimeWeight = chop14 < 38.2 ? 1.0 : 0.85
+            baseWeight = chop14 < 38.2 ? 1.0 : 0.85
         case .meanReverting:
-            if let hl = ou.halfLifeBars, hl <= 4.5 {
-                regimeWeight = 0.95
+            if let hl = effectiveOUHalfLife, hl <= 4.5 {
+                baseWeight = 0.95
             } else {
-                regimeWeight = 0.78
+                baseWeight = 0.78
             }
         case .chopOrRandomWalk:
-            regimeWeight = 0.50
+            baseWeight = 0.50
         }
+        let regimeWeight = isWarmupPhase ? max(0.50, baseWeight * 0.75) : baseWeight
 
         return RegimeSnapshot(
             regime: regime,
-            hurstH2: hurst,
+            hurstH2: dfa.isWarmedUp ? dfa.hurst : hurst,
             varianceRatio4: vr4,
             zStar4: zStar4,
             chop14: chop14,
@@ -108,8 +139,8 @@ public enum RegimeClassifier {
             kalmanLevel: latestKalman.level,
             kalmanVelocity: latestKalman.velocity,
             kalmanInnovationZ: latestKalman.innovationZ,
-            ouGamma: ou.gamma,
-            ouHalfLifeBars: ou.halfLifeBars,
+            ouGamma: ou.gamma ?? logOU.beta,
+            ouHalfLifeBars: effectiveOUHalfLife,
             session: session,
             regimeWeight: regimeWeight
         )

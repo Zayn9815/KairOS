@@ -398,7 +398,249 @@ public enum VectorIndicators {
         return max(-1.0, min(1.0, sanitize(dotXY / denom, fallback: 0.0)))
     }
 
+    // MARK: - KairOS v2 Indicators (Keltner Channel, ADX, BBW Percentile, LinReg Momentum, BRR)
+
+    public static func keltnerChannel(
+        candles: [ClosedCandle],
+        period: Int = 20,
+        atrMultiplier: Double = 1.5
+    ) -> [KeltnerChannelReading] {
+        guard !candles.isEmpty, period > 0 else { return [] }
+        let closes = candles.map(\.close)
+        let mid = ema(values: closes, period: period)
+        let atr = wilderATR(candles: candles, period: period)
+        var out: [KeltnerChannelReading] = []
+        out.reserveCapacity(candles.count)
+        for i in 0..<candles.count {
+            let m = mid[i]
+            let a = atr[i]
+            out.append(
+                KeltnerChannelReading(
+                    middle: m,
+                    upper: m + atrMultiplier * a,
+                    lower: m - atrMultiplier * a,
+                    atr: a
+                )
+            )
+        }
+        return out
+    }
+
+    public static func adx(candles: [ClosedCandle], period: Int = 14) -> [ADXReading] {
+        let count = candles.count
+        guard count > 0, period > 0 else { return [] }
+        var out = [ADXReading](repeating: ADXReading(adx: 0.0, plusDI: 0.0, minusDI: 0.0, isRising: false), count: count)
+        guard count > 1 else { return out }
+
+        var tr = [Double](repeating: 0.0, count: count)
+        var plusDM = [Double](repeating: 0.0, count: count)
+        var minusDM = [Double](repeating: 0.0, count: count)
+
+        for i in 1..<count {
+            let c = candles[i]
+            let p = candles[i - 1]
+            let hl = c.high - c.low
+            let hc = abs(c.high - p.close)
+            let lc = abs(c.low - p.close)
+            tr[i] = max(0.0, sanitize(max(hl, max(hc, lc)), fallback: 0.0))
+
+            let upMove = c.high - p.high
+            let downMove = p.low - c.low
+            plusDM[i] = (upMove > downMove && upMove > 0) ? upMove : 0.0
+            minusDM[i] = (downMove > upMove && downMove > 0) ? downMove : 0.0
+        }
+
+        let pDouble = Double(period)
+        var smoothTR = 0.0
+        var smoothPlus = 0.0
+        var smoothMinus = 0.0
+        var dxSeries = [Double](repeating: 0.0, count: count)
+        var adxVal = 0.0
+        var dxSeedSum = 0.0
+        var dxSeedCount = 0
+
+        for i in 1..<count {
+            if i <= period {
+                smoothTR += tr[i]
+                smoothPlus += plusDM[i]
+                smoothMinus += minusDM[i]
+            } else {
+                smoothTR = smoothTR - (smoothTR / pDouble) + tr[i]
+                smoothPlus = smoothPlus - (smoothPlus / pDouble) + plusDM[i]
+                smoothMinus = smoothMinus - (smoothMinus / pDouble) + minusDM[i]
+            }
+
+            let plusDI = smoothTR > 1e-12 ? (100.0 * smoothPlus / smoothTR) : 0.0
+            let minusDI = smoothTR > 1e-12 ? (100.0 * smoothMinus / smoothTR) : 0.0
+            let diSum = plusDI + minusDI
+            let dx = diSum > 1e-12 ? (100.0 * abs(plusDI - minusDI) / diSum) : 0.0
+            dxSeries[i] = dx
+
+            let prevADX = adxVal
+            if i < period {
+                adxVal = dx
+            } else if i < (2 * period) {
+                dxSeedSum += dx
+                dxSeedCount += 1
+                adxVal = dxSeedSum / Double(max(1, dxSeedCount))
+            } else {
+                adxVal = ((adxVal * (pDouble - 1.0)) + dx) / pDouble
+            }
+
+            let clampedADX = max(0.0, min(100.0, sanitize(adxVal, fallback: 0.0)))
+            let rising = i >= 2 && clampedADX > prevADX + 1e-6
+            out[i] = ADXReading(
+                adx: clampedADX,
+                plusDI: max(0.0, min(100.0, sanitize(plusDI, fallback: 0.0))),
+                minusDI: max(0.0, min(100.0, sanitize(minusDI, fallback: 0.0))),
+                isRising: rising
+            )
+        }
+        return out
+    }
+
+    /// Returns causal Bollinger BandWidth `(upper - lower) / max(middle, 1e-12)` series.
+    public static func bollingerBandWidthSeries(
+        bb: [BollingerReading]
+    ) -> [Double] {
+        bb.map { band in
+            let denom = max(abs(band.middle), 1e-12)
+            let w = (band.upper - band.lower) / denom
+            return w.isFinite ? max(0.0, w) : 0.0
+        }
+    }
+
+    /// Returns the causal percentile rank (`0.0...1.0`) of `bbwSeries[index]` over trailing `lookback` bars.
+    public static func bollingerBandWidthPercentile(
+        bbwSeries: [Double],
+        at index: Int,
+        lookback: Int = 100
+    ) -> Double {
+        guard bbwSeries.indices.contains(index) else { return 0.5 }
+        let start = max(0, index - lookback + 1)
+        let count = index - start + 1
+        guard count >= 10 else { return 0.5 }
+        let target = bbwSeries[index]
+        var lessOrEqual = 0
+        for i in start...index {
+            if bbwSeries[i] <= target + 1e-15 {
+                lessOrEqual += 1
+            }
+        }
+        return Double(lessOrEqual) / Double(count)
+    }
+
+    /// Causal Linear Regression momentum oscillator (TTM Squeeze style):
+    /// fits linear regression over trailing `period` bars of `close - 0.5*(donchianMid + sma20)`.
+    public static func linRegMomentum(
+        candles: [ClosedCandle],
+        period: Int = 20
+    ) -> [Double] {
+        let count = candles.count
+        guard count > 0, period >= 2 else { return [] }
+        let closes = candles.map(\.close)
+        let sma = simpleMovingAverage(values: closes, period: period)
+
+        var delta = [Double](repeating: 0.0, count: count)
+        for i in 0..<count {
+            let start = max(0, i - period + 1)
+            var hi = -Double.infinity
+            var lo = Double.infinity
+            for j in start...i {
+                if candles[j].high > hi { hi = candles[j].high }
+                if candles[j].low < lo { lo = candles[j].low }
+            }
+            let donchianMid = 0.5 * (hi + lo)
+            let baseline = 0.5 * (donchianMid + sma[i])
+            delta[i] = sanitize(candles[i].close - baseline, fallback: 0.0)
+        }
+
+        var out = [Double](repeating: 0.0, count: count)
+        for i in 0..<count {
+            let start = max(0, i - period + 1)
+            let n = i - start + 1
+            if n < 2 {
+                out[i] = delta[i]
+                continue
+            }
+            let nD = Double(n)
+            let meanX = 0.5 * (nD - 1.0)
+            let varX = nD * (nD * nD - 1.0) / 12.0
+            var sumY = 0.0
+            var sumXY = 0.0
+            for j in 0..<n {
+                let y = delta[start + j]
+                sumY += y
+                sumXY += Double(j) * y
+            }
+            let meanY = sumY / nD
+            let slope = varX > 1e-12 ? (sumXY - nD * meanX * meanY) / varX : 0.0
+            let intercept = meanY - slope * meanX
+            let val = intercept + slope * (nD - 1.0)
+            out[i] = sanitize(val, fallback: 0.0)
+        }
+        return out
+    }
+
+    /// Body-to-Range Ratio (`BRR`) in `[0, 1]`.
+    public static func bodyToRangeRatio(of candle: ClosedCandle) -> Double {
+        let range = candle.high - candle.low
+        guard range > 1e-12 else { return 0.0 }
+        return max(0.0, min(1.0, abs(candle.close - candle.open) / range))
+    }
+
+    /// Close Location Value (`CLV`) in `[0, 1]` (`0.5` if `range < 1e-12`).
+    public static func closeLocationValue(of candle: ClosedCandle) -> Double {
+        let range = candle.high - candle.low
+        guard range >= 1e-12 else { return 0.5 }
+        return max(0.0, min(1.0, (candle.close - candle.low) / range))
+    }
+
+    /// Upper Wick Ratio (`UWR`) in `[0, 1]`.
+    public static func upperWickRatio(of candle: ClosedCandle) -> Double {
+        let range = candle.high - candle.low
+        guard range > 1e-12 else { return 0.0 }
+        let upper = max(0.0, candle.high - max(candle.open, candle.close))
+        return max(0.0, min(1.0, upper / range))
+    }
+
+    /// Lower Wick Ratio (`LWR`) in `[0, 1]`.
+    public static func lowerWickRatio(of candle: ClosedCandle) -> Double {
+        let range = candle.high - candle.low
+        guard range > 1e-12 else { return 0.0 }
+        let lower = max(0.0, min(candle.open, candle.close) - candle.low)
+        return max(0.0, min(1.0, lower / range))
+    }
+
     private static func sanitize(_ value: Double, fallback: Double) -> Double {
         value.isFinite ? value : fallback
+    }
+}
+
+public struct KeltnerChannelReading: Sendable, Equatable {
+    public let middle: Double
+    public let upper: Double
+    public let lower: Double
+    public let atr: Double
+
+    public init(middle: Double, upper: Double, lower: Double, atr: Double) {
+        self.middle = middle
+        self.upper = upper
+        self.lower = lower
+        self.atr = atr
+    }
+}
+
+public struct ADXReading: Sendable, Equatable {
+    public let adx: Double
+    public let plusDI: Double
+    public let minusDI: Double
+    public let isRising: Bool
+
+    public init(adx: Double, plusDI: Double, minusDI: Double, isRising: Bool) {
+        self.adx = adx
+        self.plusDI = plusDI
+        self.minusDI = minusDI
+        self.isRising = isRising
     }
 }

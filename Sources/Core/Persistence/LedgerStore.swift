@@ -116,6 +116,16 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                 """)
         }
 
+        migrator.registerMigration("v2_recovery_state_\(flag)") { db in
+            try db.execute(sql: """
+                ALTER TABLE daily_equity ADD COLUMN recovery_policy TEXT NOT NULL DEFAULT 'singleSniper';
+                ALTER TABLE daily_equity ADD COLUMN recovery_step INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE daily_equity ADD COLUMN pending_recovery_symbol TEXT;
+                ALTER TABLE daily_equity ADD COLUMN pending_recovery_base_stake REAL;
+                ALTER TABLE daily_equity ADD COLUMN pending_recovery_multiplier REAL;
+                """)
+        }
+
         return migrator
     }
 
@@ -172,6 +182,7 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
 
     public func settlePassiveFill(orderID: String, profit: Double, isWin: Bool) throws {
         let now = Date().timeIntervalSince1970
+        let isTie = abs(profit) < 1e-9
         try dbPool.write { db in
             let existing = try Row.fetchOne(
                 db,
@@ -179,16 +190,22 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                 arguments: [orderID]
             )
 
+            let isWinArg: Int? = isTie ? nil : (isWin ? 1 : 0)
             try db.execute(
                 sql: """
                 UPDATE passive_fills
                 SET profit = ?, is_win = ?, settled_at = ?
                 WHERE order_id = ?
                 """,
-                arguments: [profit, isWin ? 1 : 0, now, orderID]
+                arguments: [profit, isWinArg, now, orderID]
             )
 
             guard let row = existing, (row["settled_at"] as Double?) == nil else {
+                return
+            }
+
+            // Tie / draw (|profit| < 1e-9) is strictly neutral
+            if isTie {
                 return
             }
 
@@ -231,7 +248,12 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
         peakEquity: Double,
         tradesToday: Int,
         consecutiveLosses: Int,
-        lastLossStake: Double?
+        lastLossStake: Double?,
+        recoveryPolicy: RecoveryPolicy = .singleSniper,
+        recoveryStep: RecoveryStep = .base,
+        pendingRecoverySymbol: String? = nil,
+        pendingRecoveryBaseStake: Double? = nil,
+        pendingRecoveryMultiplier: Double? = nil
     ) throws {
         let now = Date().timeIntervalSince1970
         let flag = Mode.isDemoFlag
@@ -240,8 +262,10 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                 sql: """
                 INSERT INTO daily_equity (
                     utc_day, is_demo, starting_equity, current_equity, peak_equity,
-                    trades_today, consecutive_losses, last_loss_stake, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    trades_today, consecutive_losses, last_loss_stake, updated_at,
+                    recovery_policy, recovery_step, pending_recovery_symbol,
+                    pending_recovery_base_stake, pending_recovery_multiplier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(utc_day) DO UPDATE SET
                     starting_equity = excluded.starting_equity,
                     current_equity = excluded.current_equity,
@@ -249,7 +273,12 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                     trades_today = excluded.trades_today,
                     consecutive_losses = excluded.consecutive_losses,
                     last_loss_stake = excluded.last_loss_stake,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    recovery_policy = excluded.recovery_policy,
+                    recovery_step = excluded.recovery_step,
+                    pending_recovery_symbol = excluded.pending_recovery_symbol,
+                    pending_recovery_base_stake = excluded.pending_recovery_base_stake,
+                    pending_recovery_multiplier = excluded.pending_recovery_multiplier
                 """,
                 arguments: [
                     utcDay,
@@ -261,6 +290,11 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                     consecutiveLosses,
                     lastLossStake,
                     now,
+                    recoveryPolicy.rawValue,
+                    recoveryStep.rawValue,
+                    pendingRecoverySymbol,
+                    pendingRecoveryBaseStake,
+                    pendingRecoveryMultiplier,
                 ]
             )
         }
@@ -294,6 +328,38 @@ public actor LedgerStore<Mode: LedgerMode>: LedgerStoring {
                 tradesToday: row["trades_today"],
                 consecutiveLosses: row["consecutive_losses"],
                 lastLossStake: row["last_loss_stake"]
+            )
+        }
+    }
+
+    public func loadRecoveryState(for utcDay: String) throws -> (
+        recoveryPolicy: RecoveryPolicy,
+        recoveryStep: RecoveryStep,
+        pendingRecoverySymbol: String?,
+        pendingRecoveryBaseStake: Double?,
+        pendingRecoveryMultiplier: Double?
+    ) {
+        try dbPool.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT recovery_policy, recovery_step, pending_recovery_symbol,
+                       pending_recovery_base_stake, pending_recovery_multiplier
+                FROM daily_equity
+                WHERE utc_day = ?
+                """,
+                arguments: [utcDay]
+            ) else {
+                return (.singleSniper, .base, nil, nil, nil)
+            }
+            let policyRaw: String = (row["recovery_policy"] as String?) ?? RecoveryPolicy.singleSniper.rawValue
+            let stepRaw: Int = (row["recovery_step"] as Int?) ?? 0
+            return (
+                recoveryPolicy: RecoveryPolicy(rawValue: policyRaw) ?? .singleSniper,
+                recoveryStep: RecoveryStep(rawValue: stepRaw) ?? .base,
+                pendingRecoverySymbol: row["pending_recovery_symbol"],
+                pendingRecoveryBaseStake: row["pending_recovery_base_stake"],
+                pendingRecoveryMultiplier: row["pending_recovery_multiplier"]
             )
         }
     }

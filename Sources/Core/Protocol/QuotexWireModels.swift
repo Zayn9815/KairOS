@@ -14,24 +14,42 @@ public enum MarketKind: String, Sendable, Codable, Hashable, CaseIterable {
     }
 }
 
+public typealias MarketMode = MarketKind
+
 public enum Timeframe: Int, Sendable, Codable, CaseIterable, Hashable, Comparable {
+    case s5  = 5
+    case s30 = 30
     case m1  = 60
+    case m2  = 120
+    case m3  = 180
     case m5  = 300
+    case m10 = 600
     case m30 = 1800
     case h1  = 3600
 
+    /// Legacy / Strategy Lab standard timeframes.
+    public static let standardCases: [Timeframe] = [.m1, .m5, .m30, .h1]
+
+    public var isUltraShortManualOnly: Bool { rawValue < 60 }
+
     public var ewmaLambda: Double {
         switch self {
-        case .m1: return 0.88
-        case .m5: return 0.90
+        case .s5, .s30: return 0.85
+        case .m1, .m2, .m3: return 0.88
+        case .m5, .m10: return 0.90
         case .m30, .h1: return 0.92
         }
     }
 
     public var displayLabel: String {
         switch self {
+        case .s5: return "5s"
+        case .s30: return "30s"
         case .m1: return "1m"
+        case .m2: return "2m"
+        case .m3: return "3m"
         case .m5: return "5m"
+        case .m10: return "10m"
         case .m30: return "30m"
         case .h1: return "1h"
         }
@@ -40,14 +58,27 @@ public enum Timeframe: Int, Sendable, Codable, CaseIterable, Hashable, Comparabl
     /// Retention duration in days sized to reach N >= 200 pooled OOS trades.
     public var retentionDays: Int {
         switch self {
-        case .m1: return 60
-        case .m5: return 90
+        case .s5, .s30: return 7
+        case .m1, .m2, .m3: return 60
+        case .m5, .m10: return 90
         case .m30, .h1: return 365
         }
     }
 
     public static func < (lhs: Timeframe, rhs: Timeframe) -> Bool {
         lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct InstrumentKey: Sendable, Hashable, Codable {
+    public let symbol: String
+    public let timeframe: Timeframe
+    public let marketKind: MarketKind
+
+    public init(symbol: String, timeframe: Timeframe, marketKind: MarketKind) {
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.marketKind = marketKind
     }
 }
 
@@ -62,14 +93,16 @@ public enum EntryMode: String, Sendable, Codable, CaseIterable, Hashable {
         }
     }
 
-    /// Hard-blocks CURRENT_CANDLE on 1m due to the broker's 30-second purchase lockout.
+    /// Hard-blocks CURRENT_CANDLE on <= 1m due to the broker's 30-second purchase lockout.
     public func isAllowed(for timeframe: Timeframe) -> Bool {
-        if self == .currentCandle && timeframe == .m1 { return false }
+        if self == .currentCandle && timeframe.rawValue <= 60 { return false }
         return true
     }
 }
 
 public enum ExpiryHorizon: Int, Sendable, Codable, CaseIterable, Hashable, Comparable {
+    case s5    = 5
+    case s30   = 30
     case s60   = 60
     case s120  = 120
     case s180  = 180
@@ -79,12 +112,17 @@ public enum ExpiryHorizon: Int, Sendable, Codable, CaseIterable, Hashable, Compa
     case s1800 = 1800
     case s3600 = 3600
 
-    public var purgeBarsOnM1: Int { rawValue / 60 }
+    public var isManualSpotOnly: Bool { rawValue < 60 }
+    public static let autoSignalCases: [ExpiryHorizon] = [.s60, .s120, .s180, .s300, .s600, .s900, .s1800, .s3600]
+
+    public var purgeBarsOnM1: Int { max(1, Int(ceil(Double(rawValue) / 60.0))) }
     public var embargoBarsOnM1: Int { max(purgeBarsOnM1, 10) }
     public var usesTurboPayout: Bool { rawValue <= 300 }
 
     public var displayLabel: String {
         switch self {
+        case .s5: return "5s"
+        case .s30: return "30s"
         case .s60: return "1m"
         case .s120: return "2m"
         case .s180: return "3m"
@@ -101,6 +139,7 @@ public enum ExpiryHorizon: Int, Sendable, Codable, CaseIterable, Hashable, Compa
     /// Resolves any desired expiry duration to the nearest runtime-verified slot,
     /// breaking ties toward the longer duration to protect against manual tap lag.
     public func resolved(against verifiedSlots: Set<ExpiryHorizon>) -> ExpiryHorizon {
+        if isManualSpotOnly { return self }
         let pool = verifiedSlots.isEmpty ? Self.baselineVerifiedSlots : verifiedSlots
         if pool.contains(self) { return self }
         return pool.min { lhs, rhs in
@@ -234,7 +273,7 @@ public enum TradeDirection: String, Sendable, Codable, Hashable {
     public var sign: Double { self == .call ? 1.0 : -1.0 }
 }
 
-public enum ExpiryMode: String, Sendable, Codable {
+public enum ExpiryMode: String, Sendable, Codable, Hashable {
     /// Fixed server clock boundary (Live + OTC).
     case time
     /// Rolling duration from entry (OTC only).
@@ -247,6 +286,13 @@ public enum StrategyID: String, Sendable, Codable, Hashable, CaseIterable {
     case liveStructural30m1h
     case otcExhaustion1m5m
     case otcDriftContinuation1m5m
+    // KairOS v2 orthogonal confluence strategies (S1–S6)
+    case s1QuantMeanReversion
+    case s2DynamicSRRejection
+    case s3HTFMomentumPullback
+    case s4SqueezeBreakout
+    case s5OTCRoundExhaustion
+    case s6MicrostructureSpot
 }
 
 public enum StrategyPromotionStatus: String, Sendable, Codable, Equatable {
@@ -373,6 +419,8 @@ public struct TickEvent: Sendable, Equatable {
     }
 }
 
+public typealias RawTick = TickEvent
+
 public struct ClosedCandle: Sendable, Codable, Equatable {
     public let symbol: String
     public let timeframe: Timeframe
@@ -391,6 +439,12 @@ public struct ClosedCandle: Sendable, Codable, Equatable {
     public let priceAtT20: Double?
     /// Captured at :55 for L5R Toxic Radar.
     public let second55Price: Double?
+    /// Live-only tick count (nil when hydrated from SQLite / history).
+    public let tickCount: Int?
+    /// Live-only price captured at the start of the late-second window (final 3s, or 1.5s on 5s).
+    public let lateWindowStartPrice: Double?
+    /// Live-only late-second window duration in seconds.
+    public let lateWindowDurationSec: Double?
 
     public init(
         symbol: String,
@@ -406,7 +460,10 @@ public struct ClosedCandle: Sendable, Codable, Equatable {
         priceAtT05: Double? = nil,
         priceAtT10: Double? = nil,
         priceAtT20: Double? = nil,
-        second55Price: Double? = nil
+        second55Price: Double? = nil,
+        tickCount: Int? = nil,
+        lateWindowStartPrice: Double? = nil,
+        lateWindowDurationSec: Double? = nil
     ) {
         self.symbol = symbol
         self.timeframe = timeframe
@@ -422,6 +479,9 @@ public struct ClosedCandle: Sendable, Codable, Equatable {
         self.priceAtT10 = priceAtT10
         self.priceAtT20 = priceAtT20
         self.second55Price = second55Price
+        self.tickCount = tickCount
+        self.lateWindowStartPrice = lateWindowStartPrice
+        self.lateWindowDurationSec = lateWindowDurationSec
     }
 
     public var hasIntrabarCheckpoints: Bool {
@@ -443,6 +503,8 @@ public enum QXPassiveEvent: Sendable {
     case orderOpened(orderID: String, symbol: String, direction: TradeDirection, stake: Double, openTime: TimeInterval, expiryTime: TimeInterval, isDemo: Bool)
     case orderClosed(orderID: String, profit: Double, isWin: Bool, isDemo: Bool)
     case engineIOPong(rttSeconds: Double)
+    case domState(DOMStateSnapshot)
+    case scrollbackStatus(status: String, detail: String?)
     case parseAnomaly(eventName: String, detail: String)
 }
 
@@ -484,7 +546,15 @@ public struct ExpiryValidationResult: Sendable, Equatable {
     public let effectiveHorizon: ExpiryHorizon
     public let didFallbackToVerifiedSlot: Bool
     public let targetExpiryEpoch: TimeInterval
+    /// Backward-compatible legacy flag (`rolledToNextCandle || isCutoffBlocked`).
     public let isCutoffLocked: Bool
+    /// True when `remainingSec <= 32.0` rolled a `.time` expiry to `currentBoundaryEnd + duration` (still executable for `.nextCandle`).
+    public let rolledToNextCandle: Bool
+    /// True ONLY when execution is hard-blocked (`currentCandle && rolledToNextCandle`, Live 1h rollover, or `!passesPayoutFloor`).
+    public let isCutoffBlocked: Bool
+    public let passesPayoutFloor: Bool
+    public let effectiveExpiryMode: ExpiryMode
+    public let remainingSecondsToBoundary: TimeInterval
     public let uiDriftSeconds: Double?
     public let isUIAligned: Bool
 
@@ -495,13 +565,23 @@ public struct ExpiryValidationResult: Sendable, Equatable {
         targetExpiryEpoch: TimeInterval,
         isCutoffLocked: Bool,
         uiDriftSeconds: Double?,
-        isUIAligned: Bool
+        isUIAligned: Bool,
+        rolledToNextCandle: Bool = false,
+        isCutoffBlocked: Bool = false,
+        passesPayoutFloor: Bool = true,
+        effectiveExpiryMode: ExpiryMode = .time,
+        remainingSecondsToBoundary: TimeInterval = 0
     ) {
         self.requestedHorizon = requestedHorizon
         self.effectiveHorizon = effectiveHorizon
         self.didFallbackToVerifiedSlot = didFallbackToVerifiedSlot
         self.targetExpiryEpoch = targetExpiryEpoch
         self.isCutoffLocked = isCutoffLocked
+        self.rolledToNextCandle = rolledToNextCandle
+        self.isCutoffBlocked = isCutoffBlocked
+        self.passesPayoutFloor = passesPayoutFloor
+        self.effectiveExpiryMode = effectiveExpiryMode
+        self.remainingSecondsToBoundary = remainingSecondsToBoundary
         self.uiDriftSeconds = uiDriftSeconds
         self.isUIAligned = isUIAligned
     }
@@ -767,8 +847,16 @@ public struct SignalCandidate: Sendable, Equatable, Identifiable {
 }
 
 public enum ArmingState: Sendable, Equatable {
+    case idle
+    case loadingHistory(loaded: Int, target: Int)
+    case autoScrolling(attempt: Int)
+    case manualScrollRequired(loaded: Int, target: Int)
     case scanning
-    /// Graceful "No Edge Found" Real mode.
+    case scanningPhase(ScanPhase)
+    case lockedSignal(LockedSignal)
+    case noSignalFound(NoSignalReason)
+    case blocked(BlockReason)
+    /// Graceful "No Edge Found" Real mode (legacy compatibility).
     case disciplineTelemetryOnly(reason: String)
     case arming(candidate: SignalCandidate, secondsToClose: Int)
     case confirmed(signal: SignalCandidate, executionWindowEndsAt: TimeInterval)
@@ -796,6 +884,8 @@ public enum RiskLockReason: String, Sendable, Codable {
     case dailyMaxTrades
     case dailyProfitTarget
     case profitGivebackGuard
+    case recoveryStep1Failed
+    case recoveryStep2TiltLockout
 }
 
 public struct LockoutAnchor: Sendable, Codable, Equatable {
@@ -823,6 +913,7 @@ public struct LockoutAnchor: Sendable, Codable, Equatable {
 public enum SessionRiskState: Sendable, Equatable {
     case active(recommendedStakeFraction: Double)
     case cautionHalfSize(recommendedStakeFraction: Double, minEVRequired: Double)
+    case recoveryStep1Active(recommendedStakeFraction: Double, multiplier: Double, minEVRequired: Double, symbol: String)
     case cooldownLocked(anchor: LockoutAnchor)
     case dailyStopLocked(anchor: LockoutAnchor)
     case dailyProfitLocked(anchor: LockoutAnchor)
@@ -974,4 +1065,474 @@ public protocol PiPHUDCoordinating: AnyObject {
     func stopPiPWithoutDestroyingLayer()
     func updateModel(_ model: HUDRenderModel)
     func applyThermalTier(_ state: ProcessInfo.ThermalState)
+}
+
+// MARK: - 7. KairOS v2 Core Domain Models
+
+public enum ScanTimeframeSelection: Sendable, Codable, Hashable {
+    case auto
+    case manual(Timeframe)
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .manual(let tf): return tf.displayLabel
+        }
+    }
+
+    public var manualTimeframe: Timeframe? {
+        if case .manual(let tf) = self { return tf }
+        return nil
+    }
+}
+
+public enum RecoveryPolicy: String, Sendable, Codable, CaseIterable, Hashable {
+    case singleSniper
+    case oneStepRecovery
+
+    public var displayLabel: String {
+        switch self {
+        case .singleSniper: return "Single Sniper"
+        case .oneStepRecovery: return "1-Step Recovery"
+        }
+    }
+}
+
+public enum RecoveryStep: Int, Sendable, Codable, Hashable {
+    case base = 0
+    case step1 = 1
+}
+
+public enum ConfirmationFamily: String, Sendable, Codable, CaseIterable, Hashable {
+    case macroStructure = "F1"
+    case quantVolatility = "F2"
+    case dynamicSRPsychology = "F3"
+    case htfMomentum = "F4"
+    case microExhaustion = "F5"
+
+    public var shortCode: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .macroStructure: return "Macro Structure"
+        case .quantVolatility: return "Quant Volatility"
+        case .dynamicSRPsychology: return "Dynamic S/R + Psych"
+        case .htfMomentum: return "HTF Momentum"
+        case .microExhaustion: return "Micro / Exhaustion"
+        }
+    }
+}
+
+public enum ConfirmationStrength: String, Sendable, Codable, Hashable {
+    case none
+    case standard
+    case strong
+}
+
+public struct ConfirmationItem: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { "\(family.rawValue)-\(label)" }
+    public let family: ConfirmationFamily
+    public let direction: TradeDirection
+    public let strength: ConfirmationStrength
+    /// Normalized quality contribution in [0.0, 1.0].
+    public let quality: Double
+    public let label: String
+    public let detail: String
+
+    public init(
+        family: ConfirmationFamily,
+        direction: TradeDirection,
+        strength: ConfirmationStrength,
+        quality: Double,
+        label: String,
+        detail: String = ""
+    ) {
+        self.family = family
+        self.direction = direction
+        self.strength = strength
+        self.quality = max(0.0, min(1.0, quality))
+        self.label = label
+        self.detail = detail
+    }
+}
+
+public enum ConfluenceTier: String, Sendable, Codable, CaseIterable, Hashable, Comparable {
+    case high
+    case higher
+    case veryStrong
+    case elite
+
+    public var displayLabel: String {
+        switch self {
+        case .high: return "HIGH"
+        case .higher: return "HIGHER"
+        case .veryStrong: return "VERY STRONG"
+        case .elite: return "ELITE"
+        }
+    }
+
+    public var rangePct: ClosedRange<Int> {
+        switch self {
+        case .high: return 72...79
+        case .higher: return 80...85
+        case .veryStrong: return 86...91
+        case .elite: return 92...96
+        }
+    }
+
+    private var sortRank: Int {
+        switch self {
+        case .high: return 1
+        case .higher: return 2
+        case .veryStrong: return 3
+        case .elite: return 4
+        }
+    }
+
+    public static func < (lhs: ConfluenceTier, rhs: ConfluenceTier) -> Bool {
+        lhs.sortRank < rhs.sortRank
+    }
+}
+
+public struct ActiveLockScope: Sendable, Codable, Hashable {
+    public let symbol: String
+    public let timeframe: Timeframe
+    public let expiryMode: ExpiryMode
+    public let durationSec: Int
+    public let sessionEpoch: UInt64
+
+    public init(
+        symbol: String,
+        timeframe: Timeframe,
+        expiryMode: ExpiryMode,
+        durationSec: Int,
+        sessionEpoch: UInt64
+    ) {
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.expiryMode = expiryMode
+        self.durationSec = durationSec
+        self.sessionEpoch = sessionEpoch
+    }
+}
+
+public struct SignalKey: Sendable, Codable, Hashable {
+    public let symbol: String
+    public let marketKind: MarketKind
+    public let timeframe: Timeframe
+    public let expiryMode: ExpiryMode
+    public let durationSec: Int
+    /// `Int64(targetExpiryEpochSec)` for TIME, or `Int64(lockedAtEpochSec)` for TIMER.
+    public let anchorEpochSec: Int64
+    public let sessionEpoch: UInt64
+
+    public init(
+        symbol: String,
+        marketKind: MarketKind,
+        timeframe: Timeframe,
+        expiryMode: ExpiryMode,
+        durationSec: Int,
+        anchorEpochSec: Int64,
+        sessionEpoch: UInt64
+    ) {
+        self.symbol = symbol
+        self.marketKind = marketKind
+        self.timeframe = timeframe
+        self.expiryMode = expiryMode
+        self.durationSec = durationSec
+        self.anchorEpochSec = anchorEpochSec
+        self.sessionEpoch = sessionEpoch
+    }
+
+    public var scope: ActiveLockScope {
+        ActiveLockScope(
+            symbol: symbol,
+            timeframe: timeframe,
+            expiryMode: expiryMode,
+            durationSec: durationSec,
+            sessionEpoch: sessionEpoch
+        )
+    }
+}
+
+public enum SafeMarginState: Sendable, Codable, Equatable {
+    case optimal
+    case marginal(targetPrice: Double)
+    case doNotChase
+    case deepPullbackCaution
+    case closingSoon(remainingSec: Int)
+    case cutoffLocked
+    case expiredWaitNext
+    case invalidated
+
+    public var isTerminal: Bool {
+        switch self {
+        case .invalidated, .cutoffLocked:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .optimal: return "OPTIMAL ENTRY"
+        case .marginal: return "MARGINAL — WAIT PULLBACK"
+        case .doNotChase: return "DO NOT CHASE"
+        case .deepPullbackCaution: return "DEEP PULLBACK CAUTION"
+        case .closingSoon(let rem): return "CLOSING SOON (\(rem)s)"
+        case .cutoffLocked: return "CUTOFF LOCKED"
+        case .expiredWaitNext: return "EXPIRED — WAIT NEXT"
+        case .invalidated: return "INVALIDATED"
+        }
+    }
+}
+
+public enum ScanPhase: String, Sendable, Codable, Hashable {
+    case idle
+    case warmingHistory
+    case evaluatingQuant
+    case checkingConfluence
+    case verifyingRisk
+
+    public var displayLabel: String {
+        switch self {
+        case .idle: return "Idle"
+        case .warmingHistory: return "Loading History"
+        case .evaluatingQuant: return "Quant Math"
+        case .checkingConfluence: return "Confluence Scan"
+        case .verifyingRisk: return "Risk & EV Check"
+        }
+    }
+}
+
+public struct DOMStateSnapshot: Sendable, Codable, Equatable {
+    public let symbol: String?
+    public let assetLabel: String?
+    public let payoutPct: Double?
+    public let expiryMode: ExpiryMode?
+    public let expiryText: String?
+    public let durationSec: Int?
+    public let isDemo: Bool?
+    public let balanceText: String?
+    public let crowdCallRatio: Double?
+    public let capturedAt: TimeInterval
+
+    public init(
+        symbol: String? = nil,
+        assetLabel: String? = nil,
+        payoutPct: Double? = nil,
+        expiryMode: ExpiryMode? = nil,
+        expiryText: String? = nil,
+        durationSec: Int? = nil,
+        isDemo: Bool? = nil,
+        balanceText: String? = nil,
+        crowdCallRatio: Double? = nil,
+        capturedAt: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.symbol = symbol
+        self.assetLabel = assetLabel
+        self.payoutPct = payoutPct
+        self.expiryMode = expiryMode
+        self.expiryText = expiryText
+        self.durationSec = durationSec
+        self.isDemo = isDemo
+        self.balanceText = balanceText
+        self.crowdCallRatio = crowdCallRatio
+        self.capturedAt = capturedAt
+    }
+}
+
+public enum NoSignalReason: Sendable, Codable, Equatable {
+    case insufficientConfluence(aligned: Int, required: Int)
+    case opposingStructure
+    case opposingStrongConfirmation
+    case missingAnchorOrTrigger
+    case hardVeto(String)
+    case belowEVFloor(ev: Double, required: Double)
+    case uncalibratedShadowOnly(samples: Int, required: Int)
+    case regimeChopOrRandomWalk
+    case latencyOrJitterExceeded(String)
+    case payoutBelowFloor(actualPct: Double, requiredPct: Double)
+    case riskLocked(String)
+    case other(String)
+
+    public var displayLabel: String {
+        switch self {
+        case .insufficientConfluence(let aligned, let req):
+            return "NO SIGNAL FOUND (\(aligned)/\(req) confirmations)"
+        case .opposingStructure:
+            return "NO SIGNAL FOUND (Opposing HTF structure)"
+        case .opposingStrongConfirmation:
+            return "NO SIGNAL FOUND (Opposing strong family)"
+        case .missingAnchorOrTrigger:
+            return "NO SIGNAL FOUND (Missing anchor or trigger)"
+        case .hardVeto(let reason):
+            return "NO SIGNAL FOUND (\(reason))"
+        case .belowEVFloor(let ev, let req):
+            return String(format: "NO SIGNAL FOUND (EV %.1f%% < %.1f%%)", ev * 100.0, req * 100.0)
+        case .uncalibratedShadowOnly(let samples, let req):
+            return "Calibrating (N=\(samples)/\(req) • Shadow Only)"
+        case .regimeChopOrRandomWalk:
+            return "NO SIGNAL FOUND (Chop / Random Walk)"
+        case .latencyOrJitterExceeded(let detail):
+            return "NO SIGNAL FOUND (Feed \(detail))"
+        case .payoutBelowFloor(let actual, let req):
+            return String(format: "NO SIGNAL FOUND (Payout %.0f%% < %.0f%%)", actual, req)
+        case .riskLocked(let reason):
+            return "RISK LOCKED (\(reason))"
+        case .other(let text):
+            return text
+        }
+    }
+}
+
+public enum BlockReason: Sendable, Codable, Equatable {
+    case telemetryUnhealthy(String)
+    case clockUnsynced
+    case cutoffBlocked(String)
+    case payoutTooLow(actualPct: Double, minPct: Double)
+    case rolloverBlackout
+    case riskLocked(RiskLockReason)
+    case toxicMarket(score: Double)
+    case insufficientHistory(loaded: Int, required: Int)
+    case latencyExceeded(String)
+
+    public var displayLabel: String {
+        switch self {
+        case .telemetryUnhealthy(let reason): return "Telemetry: \(reason)"
+        case .clockUnsynced: return "Syncing Server Clock"
+        case .cutoffBlocked(let detail): return "Cutoff Blocked: \(detail)"
+        case .payoutTooLow(let actual, let min):
+            return String(format: "Payout %.0f%% < %.0f%% Floor", actual, min)
+        case .rolloverBlackout: return "Rollover Blackout (21:55–22:10 UTC)"
+        case .riskLocked(let reason): return "Risk Locked (\(reason.rawValue))"
+        case .toxicMarket(let score): return String(format: "Toxic OTC (%.0f/100)", score)
+        case .insufficientHistory(let loaded, let req): return "History \(loaded)/\(req) bars"
+        case .latencyExceeded(let detail): return "Latency Guard: \(detail)"
+        }
+    }
+}
+
+public struct LockedSignal: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let key: SignalKey
+    public let symbol: String
+    public let displayName: String
+    public let marketKind: MarketKind
+    public let timeframe: Timeframe
+    public let direction: TradeDirection
+    public let strategyID: StrategyID
+    public let entryMode: EntryMode
+    public let expiryMode: ExpiryMode
+    public let expiryHorizon: ExpiryHorizon
+    public let durationSec: Int
+    public let lockedAtEpochSec: TimeInterval
+    public let tradeStartEpochSec: TimeInterval
+    public let targetExpiryEpochSec: TimeInterval
+    public let referencePrice: Double
+    public let atr14: Double
+    public let payoutDecimal: Double
+    public let tier: ConfluenceTier
+    public let confluencePct: Int
+    public let effectiveConfirmations: Int
+    public let strongConfirmations: Int
+    public let confirmations: [ConfirmationItem]
+    public let estimatedWinRate: Double
+    public let expectedValue: Double
+    public let sampleCount: Int
+    public let isDemoWarmupUncalibrated: Bool
+    public let isRecoveryStep1: Bool
+    public let recommendedStakeFraction: Double
+    public let recoveryMultiplier: Double?
+    public let regime: MarketRegime
+    public var safeMargin: SafeMarginState
+    public let tickSource: TickSource
+    public let promotionStatus: StrategyPromotionStatus
+    public let isShadowOnly: Bool
+    public let rolledToNextCandle: Bool
+    public let rationale: String
+    public let legacyCandidate: SignalCandidate?
+
+    public var scope: ActiveLockScope { key.scope }
+
+    public init(
+        id: UUID = UUID(),
+        key: SignalKey,
+        symbol: String,
+        displayName: String,
+        marketKind: MarketKind,
+        timeframe: Timeframe,
+        direction: TradeDirection,
+        strategyID: StrategyID,
+        entryMode: EntryMode,
+        expiryMode: ExpiryMode,
+        expiryHorizon: ExpiryHorizon,
+        durationSec: Int,
+        lockedAtEpochSec: TimeInterval,
+        tradeStartEpochSec: TimeInterval,
+        targetExpiryEpochSec: TimeInterval,
+        referencePrice: Double,
+        atr14: Double,
+        payoutDecimal: Double,
+        tier: ConfluenceTier,
+        confluencePct: Int,
+        effectiveConfirmations: Int,
+        strongConfirmations: Int,
+        confirmations: [ConfirmationItem],
+        estimatedWinRate: Double,
+        expectedValue: Double,
+        sampleCount: Int,
+        isDemoWarmupUncalibrated: Bool = false,
+        isRecoveryStep1: Bool = false,
+        recommendedStakeFraction: Double = 0.01,
+        recoveryMultiplier: Double? = nil,
+        regime: MarketRegime,
+        safeMargin: SafeMarginState = .optimal,
+        tickSource: TickSource = .sniffer,
+        promotionStatus: StrategyPromotionStatus = .shadowOnly,
+        isShadowOnly: Bool = false,
+        rolledToNextCandle: Bool = false,
+        rationale: String = "",
+        legacyCandidate: SignalCandidate? = nil
+    ) {
+        self.id = id
+        self.key = key
+        self.symbol = symbol
+        self.displayName = displayName
+        self.marketKind = marketKind
+        self.timeframe = timeframe
+        self.direction = direction
+        self.strategyID = strategyID
+        self.entryMode = entryMode
+        self.expiryMode = expiryMode
+        self.expiryHorizon = expiryHorizon
+        self.durationSec = durationSec
+        self.lockedAtEpochSec = lockedAtEpochSec
+        self.tradeStartEpochSec = tradeStartEpochSec
+        self.targetExpiryEpochSec = targetExpiryEpochSec
+        self.referencePrice = referencePrice
+        self.atr14 = atr14
+        self.payoutDecimal = payoutDecimal
+        self.tier = tier
+        self.confluencePct = confluencePct
+        self.effectiveConfirmations = effectiveConfirmations
+        self.strongConfirmations = strongConfirmations
+        self.confirmations = confirmations
+        self.estimatedWinRate = estimatedWinRate
+        self.expectedValue = expectedValue
+        self.sampleCount = sampleCount
+        self.isDemoWarmupUncalibrated = isDemoWarmupUncalibrated
+        self.isRecoveryStep1 = isRecoveryStep1
+        self.recommendedStakeFraction = recommendedStakeFraction
+        self.recoveryMultiplier = recoveryMultiplier
+        self.regime = regime
+        self.safeMargin = safeMargin
+        self.tickSource = tickSource
+        self.promotionStatus = promotionStatus
+        self.isShadowOnly = isShadowOnly
+        self.rolledToNextCandle = rolledToNextCandle
+        self.rationale = rationale
+        self.legacyCandidate = legacyCandidate
+    }
 }

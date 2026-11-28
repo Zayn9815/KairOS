@@ -11,6 +11,14 @@ public enum AppMetaKey: String, Sendable, CaseIterable {
     case scanMode = "scan_mode"
     case day1SpikeChecklistJSON = "day1_spike_checklist_json"
     case demoLiveSignalPreview = "demo_live_signal_preview"
+    // KairOS v2 additive settings & theme keys
+    case selectedThemeID = "selected_theme_id"
+    case recoveryPolicy = "recovery_policy"
+    case minPayoutRatio = "min_payout_ratio"
+    case historyTargetBars = "history_target_bars"
+    case audioEnabled = "audio_enabled"
+    case hapticsEnabled = "haptics_enabled"
+    case hudDockPosition = "hud_dock_position"
 }
 
 public enum MarketDataStoreError: Error, LocalizedError, Sendable {

@@ -2,6 +2,35 @@ import Foundation
 import Observation
 import WebKit
 
+private struct RawTickBatchItem: Sendable {
+    let symbol: String
+    let serverTimestamp: TimeInterval
+    let price: Double
+    let captureMonoSec: Double
+}
+
+private struct RawSnifferEnvelope: Sendable {
+    let kind: CapturedFrameKind
+    let eventTag: String
+    let socketId: Int
+    let url: String
+    let byteLength: Int
+    let truncated: Bool
+    let monotonicArrivalSec: Double
+    let textPayload: String?
+    let base64Payload: String?
+    let lifecycleState: String?
+    let lifecycleCode: Int
+    let tickBatchFlushMonoSec: Double?
+    let tickBatchItems: [RawTickBatchItem]
+    let domSnapshot: DOMStateSnapshot?
+    let domSentimentAsset: String?
+    let domSentimentCallRatio: Double?
+    let scrollbackStatus: String?
+    let scrollbackDetail: String?
+    let payloadPreview: String
+}
+
 /// `@MainActor` owner of the single persistent Quotex `WKWebView`.
 ///
 /// Crash-Proof LiveContainer / iOS 26 Lifecycle:
@@ -9,8 +38,11 @@ import WebKit
 /// - Creates `WKWebView` lazily inside `makeOrReuseWebView()` called strictly from
 ///   `UIViewRepresentable.makeUIView(context:) -> WKWebView`, returning `WKWebView` directly
 ///   with zero wrapper `UIView` reparenting.
-/// - Implements both `WKNavigationDelegate` and `WKUIDelegate` (safely handling popups and JS dialogs).
-/// - Injects strictly read-only `WebSocketSniffer.js` in `WKContentWorld.page` via a weak proxy.
+/// - Implements both `WKNavigationDelegate` and `WKUIDelegate`.
+/// - Injects strictly read-only `WebSocketSniffer.js` in `WKContentWorld.page` and
+///   `AssetSwitchHelper.js` in `WKContentWorld.defaultClient` (exposing zero globals in `.page`).
+/// - Serializes all `qxTelemetry` frames through a `.bufferingOldest(1024)` `AsyncStream`
+///   consumed on a single detached worker to preserve `45N-` FIFO ordering.
 @MainActor
 @Observable
 public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -26,6 +58,11 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     private let frameParser: QuotexFrameParser
     private var onPassiveEvents: (@MainActor ([QXPassiveEvent]) -> Void)?
     private var lastLoadedURL: URL
+    @ObservationIgnored private var activeSocketIds: Set<Int> = []
+    @ObservationIgnored private var rawFramesCapturedCount: Int = 0
+    @ObservationIgnored private var lastFrameCountPublishMono: Double = 0.0
+    @ObservationIgnored private nonisolated(unsafe) var streamContinuation: AsyncStream<RawSnifferEnvelope>.Continuation?
+    @ObservationIgnored private nonisolated(unsafe) var consumerTask: Task<Void, Never>?
 
     public init(
         initialURL: URL,
@@ -37,6 +74,118 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         self.protocolConfigStore = protocolConfigStore
         self.frameParser = frameParser
         super.init()
+        startSerialConsumerPipeline()
+    }
+
+    deinit {
+        streamContinuation?.finish()
+        consumerTask?.cancel()
+    }
+
+    private func startSerialConsumerPipeline() {
+        let (stream, continuation) = AsyncStream<RawSnifferEnvelope>.makeStream(
+            bufferingPolicy: .bufferingOldest(1024)
+        )
+        self.streamContinuation = continuation
+
+        let configStore = protocolConfigStore
+        let parser = frameParser
+
+        self.consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+            for await env in stream {
+                if Task.isCancelled { break }
+
+                let frame = CapturedRawFrame(
+                    kind: env.kind,
+                    eventTag: env.eventTag,
+                    socketId: env.socketId,
+                    url: env.url,
+                    payloadPreview: env.payloadPreview,
+                    byteLength: env.byteLength,
+                    truncated: env.truncated,
+                    monotonicSec: env.monotonicArrivalSec
+                )
+                await configStore.appendCapturedFrame(frame)
+
+                var parsedEvents: [QXPassiveEvent] = []
+                switch env.kind {
+                case .inboundText:
+                    if let text = env.textPayload {
+                        parsedEvents = await parser.parseTextFrame(
+                            text,
+                            monotonicArrivalSec: env.monotonicArrivalSec,
+                            socketId: env.socketId
+                        )
+                    }
+
+                case .inboundBinary:
+                    if env.truncated {
+                        parsedEvents = await parser.consumeTruncatedBinaryFrame(socketId: env.socketId)
+                    } else if let base64 = env.base64Payload, !base64.isEmpty {
+                        parsedEvents = await parser.parseBinaryBase64(
+                            base64,
+                            monotonicArrivalSec: env.monotonicArrivalSec,
+                            socketId: env.socketId
+                        )
+                    }
+
+                case .pingSent:
+                    await parser.notePingSent(at: env.monotonicArrivalSec, socketId: env.socketId)
+
+                case .tickBatch:
+                    let flushMono = env.tickBatchFlushMonoSec ?? 0.0
+                    parsedEvents.reserveCapacity(env.tickBatchItems.count)
+                    for item in env.tickBatchItems {
+                        let ageSec = flushMono > 0 ? max(0.0, flushMono - item.captureMonoSec) : 0.0
+                        let reconstructedMono = env.monotonicArrivalSec - ageSec
+                        parsedEvents.append(
+                            .tick(
+                                TickEvent(
+                                    symbol: item.symbol,
+                                    serverTimestamp: item.serverTimestamp,
+                                    monotonicArrivalSec: reconstructedMono,
+                                    price: item.price,
+                                    source: .sniffer
+                                )
+                            )
+                        )
+                    }
+
+                case .lifecycle:
+                    if env.lifecycleState == "close" || env.lifecycleState == "error" {
+                        await parser.resetQueue(for: env.socketId)
+                    }
+
+                case .domState:
+                    if let snap = env.domSnapshot {
+                        parsedEvents.append(.domState(snap))
+                        if let sym = snap.symbol, !sym.isEmpty, let ratio = snap.crowdCallRatio {
+                            parsedEvents.append(.depthSentimentUpdated(symbol: sym, callRatio: ratio))
+                        }
+                    }
+
+                case .domSentimentProbe:
+                    if let sym = env.domSentimentAsset, !sym.isEmpty, let ratio = env.domSentimentCallRatio {
+                        parsedEvents.append(.depthSentimentUpdated(symbol: sym, callRatio: ratio))
+                    }
+
+                case .scrollbackStatus:
+                    if let status = env.scrollbackStatus {
+                        parsedEvents.append(.scrollbackStatus(status: status, detail: env.scrollbackDetail))
+                    }
+
+                case .snifferReady, .unknown:
+                    break
+                }
+
+                if !parsedEvents.isEmpty {
+                    let eventsToDeliver = parsedEvents
+                    await MainActor.run { [weak self] in
+                        self?.onPassiveEvents?(eventsToDeliver)
+                    }
+                }
+            }
+        }
     }
 
     /// Lazily constructs the single persistent `WKWebView` strictly inside `makeUIView`
@@ -49,6 +198,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         let userContentController = WKUserContentController()
         let weakProxy = WeakScriptMessageProxy(target: self)
         userContentController.add(weakProxy, contentWorld: .page, name: "qxTelemetry")
+        userContentController.add(weakProxy, contentWorld: .defaultClient, name: "qxTelemetry")
 
         if let scriptURL = Bundle.main.url(forResource: "WebSocketSniffer", withExtension: "js"),
            let source = try? String(contentsOf: scriptURL, encoding: .utf8)
@@ -62,6 +212,20 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
             userContentController.addUserScript(snifferScript)
         } else {
             CrashAndErrorLogger.shared.log(.error, category: "WebView", "WebSocketSniffer.js missing from bundle")
+        }
+
+        if let helperURL = Bundle.main.url(forResource: "AssetSwitchHelper", withExtension: "js"),
+           let helperSource = try? String(contentsOf: helperURL, encoding: .utf8)
+        {
+            let helperScript = WKUserScript(
+                source: helperSource,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+            userContentController.addUserScript(helperScript)
+        } else {
+            CrashAndErrorLogger.shared.log(.warning, category: "WebView", "AssetSwitchHelper.js missing from bundle")
         }
 
         let configuration = WKWebViewConfiguration()
@@ -103,16 +267,13 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         symbol: String,
         config: ProtocolConfig
     ) async -> Bool {
-        guard let webView,
-              let scriptURL = Bundle.main.url(forResource: "AssetSwitchHelper", withExtension: "js"),
-              let helperSource = try? String(contentsOf: scriptURL, encoding: .utf8)
-        else {
-            return false
-        }
+        guard let webView else { return false }
 
         let invocation = """
-        const fn = \(helperSource);
-        return await fn(targetDisplayName, targetSymbol, addButtonSelector, searchInputSelector);
+        if (window.__kairosClientHelper && typeof window.__kairosClientHelper.switchAsset === "function") {
+            return await window.__kairosClientHelper.switchAsset(targetDisplayName, targetSymbol, addButtonSelector, searchInputSelector);
+        }
+        return { switched: false, reason: "Client helper unavailable" };
         """
 
         do {
@@ -137,96 +298,252 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         }
     }
 
+    public func startAutoScrollback(targetBars: Int, initialLoadedBars: Int) {
+        guard let webView else { return }
+        let js = """
+        if (window.__kairosClientHelper && typeof window.__kairosClientHelper.startScrollback === "function") {
+            window.__kairosClientHelper.startScrollback(targetBars, initialLoadedBars);
+        }
+        """
+        Task { @MainActor in
+            _ = try? await webView.callAsyncJavaScript(
+                js,
+                arguments: [
+                    "targetBars": targetBars,
+                    "initialLoadedBars": initialLoadedBars,
+                ],
+                in: nil,
+                contentWorld: .defaultClient
+            )
+        }
+    }
+
+    public func stopAutoScrollback() {
+        guard let webView else { return }
+        let js = """
+        if (window.__kairosClientHelper && typeof window.__kairosClientHelper.stopScrollback === "function") {
+            window.__kairosClientHelper.stopScrollback();
+        }
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    public func notifyHistoryProgress(count: Int, oldestTs: TimeInterval?) {
+        guard let webView else { return }
+        let js = """
+        if (window.__kairosClientHelper && typeof window.__kairosClientHelper.onHistoryProgress === "function") {
+            window.__kairosClientHelper.onHistoryProgress(barCount, oldestTs);
+        }
+        """
+        Task { @MainActor in
+            _ = try? await webView.callAsyncJavaScript(
+                js,
+                arguments: [
+                    "barCount": count,
+                    "oldestTs": oldestTs ?? 0.0,
+                ],
+                in: nil,
+                contentWorld: .defaultClient
+            )
+        }
+    }
+
+    public func resetHistoryProgress() {
+        guard let webView else { return }
+        let js = """
+        if (window.__kairosClientHelper && typeof window.__kairosClientHelper.resetHistoryProgress === "function") {
+            window.__kairosClientHelper.resetHistoryProgress();
+        }
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
     public func teardown() {
         webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: "qxTelemetry",
             contentWorld: .page
         )
+        webView?.configuration.userContentController.removeScriptMessageHandler(
+            forName: "qxTelemetry",
+            contentWorld: .defaultClient
+        )
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
         onPassiveEvents = nil
+        activeSocketIds.removeAll()
+        streamContinuation?.finish()
+        streamContinuation = nil
+        consumerTask?.cancel()
+        consumerTask = nil
     }
 
     // MARK: - Telemetry Ingestion
 
     fileprivate func handleTelemetryBody(_ body: Any) {
         guard let dict = body as? [String: Any] else { return }
-
-        let kindRaw = dict["kind"] as? String ?? "unknown"
-        let kind = CapturedFrameKind(rawValue: kindRaw) ?? .unknown
-        let eventTag = dict["eventTag"] as? String ?? (dict["state"] as? String ?? kindRaw)
-        let socketId = dict["socketId"] as? Int
-        let url = dict["url"] as? String ?? ""
-        let byteLength = dict["byteLength"] as? Int ?? 0
-        let truncated = dict["truncated"] as? Bool ?? false
         let monotonicArrival = ServerClockSync.monotonicNowSeconds()
 
-        let textPayload = dict["payload"] as? String
-        let base64Payload = dict["base64"] as? String
-        let lifecycleState = dict["state"] as? String
+        let isV2 = (dict["v"] as? Int) == 2
+        let payloadDict: [String: Any] = isV2 ? ((dict["payload"] as? [String: Any]) ?? [:]) : dict
+        let kindRaw = dict["kind"] as? String ?? "unknown"
+        let kind = Self.mapFrameKind(kindRaw)
+        let socketId = (dict["socketId"] as? Int) ?? (payloadDict["socketId"] as? Int) ?? 0
+        let url = (payloadDict["url"] as? String) ?? (dict["url"] as? String) ?? ""
+        let byteLength = (payloadDict["byteLength"] as? Int) ?? (dict["byteLength"] as? Int) ?? 0
+        let truncated = (payloadDict["truncated"] as? Bool) ?? (dict["truncated"] as? Bool) ?? false
+        let lifecycleState = (payloadDict["state"] as? String) ?? (dict["state"] as? String)
+        let lifecycleCode = (payloadDict["code"] as? Int) ?? (dict["code"] as? Int) ?? 0
+        let eventTag = (payloadDict["eventTag"] as? String)
+            ?? (dict["eventTag"] as? String)
+            ?? lifecycleState
+            ?? kindRaw
+
+        let textPayload: String? = isV2
+            ? (payloadDict["text"] as? String)
+            : (dict["payload"] as? String)
+        let base64Payload = (payloadDict["base64"] as? String) ?? (dict["base64"] as? String)
+
+        // Extract tick_batch synchronously into Sendable structs
+        let flushMonoSec = Self.asDouble(payloadDict["flushMonoSec"])
+        var tickBatchItems: [RawTickBatchItem] = []
+        if kind == .tickBatch, let rawTicks = payloadDict["ticks"] as? [[String: Any]] {
+            tickBatchItems.reserveCapacity(rawTicks.count)
+            for item in rawTicks {
+                if let sym = item["symbol"] as? String, !sym.isEmpty,
+                   let ts = Self.asDouble(item["ts"]),
+                   let price = Self.asDouble(item["price"]),
+                   ts.isFinite, ts > 0, price.isFinite, price > 0
+                {
+                    let capMono = Self.asDouble(item["captureMonoSec"]) ?? (flushMonoSec ?? 0.0)
+                    tickBatchItems.append(
+                        RawTickBatchItem(
+                            symbol: sym,
+                            serverTimestamp: ts,
+                            price: price,
+                            captureMonoSec: capMono
+                        )
+                    )
+                }
+            }
+        }
+
+        // Extract DOM state snapshot synchronously
+        var domSnapshot: DOMStateSnapshot?
+        if kind == .domState, let snapDict = payloadDict["snapshot"] as? [String: Any] {
+            let modeStr = (snapDict["expiryMode"] as? String)?.lowercased()
+            let mode: ExpiryMode? = modeStr == "timer" ? .timer : (modeStr == "time" ? .time : nil)
+            domSnapshot = DOMStateSnapshot(
+                symbol: snapDict["symbol"] as? String,
+                assetLabel: snapDict["assetLabel"] as? String,
+                payoutPct: Self.asDouble(snapDict["payoutPct"]),
+                expiryMode: mode,
+                expiryText: snapDict["expiryText"] as? String,
+                durationSec: snapDict["durationSec"] as? Int,
+                isDemo: snapDict["isDemo"] as? Bool,
+                balanceText: snapDict["balanceText"] as? String,
+                crowdCallRatio: Self.asDouble(snapDict["crowdCallRatio"])
+            )
+        }
+
+        let domSentimentAsset = payloadDict["assetLabel"] as? String
+        let domSentimentCallRatio = Self.asDouble(payloadDict["crowdCallRatio"])
+        let scrollbackStatus = payloadDict["status"] as? String
+        let scrollbackDetail = payloadDict["detail"] as? String
 
         let payloadPreview: String
         if let textPayload {
-            payloadPreview = textPayload
-        } else if let base64Payload {
+            payloadPreview = String(textPayload.prefix(512))
+        } else if let base64Payload, !base64Payload.isEmpty {
             payloadPreview = "[binary base64] \(base64Payload.prefix(256))"
+        } else if kind == .tickBatch {
+            payloadPreview = "tick_batch count=\(tickBatchItems.count)"
         } else if let lifecycleState {
-            let code = dict["code"] as? Int ?? 0
-            payloadPreview = "state=\(lifecycleState) code=\(code) url=\(url)"
+            payloadPreview = "state=\(lifecycleState) code=\(lifecycleCode) url=\(url)"
+        } else if let scrollbackStatus {
+            payloadPreview = "scrollback=\(scrollbackStatus) \(scrollbackDetail ?? "")"
         } else {
-            payloadPreview = String(describing: dict)
+            payloadPreview = String(describing: payloadDict).prefix(512).description
         }
 
-        self.totalFramesCaptured += 1
-        self.lastSnifferEventTag = eventTag
+        // Throttle observable counter updates to <= 1 Hz to avoid SwiftUI main-thread churn
+        rawFramesCapturedCount += 1
+        if monotonicArrival - lastFrameCountPublishMono >= 1.0 || rawFramesCapturedCount <= 5 {
+            lastFrameCountPublishMono = monotonicArrival
+            totalFramesCaptured = rawFramesCapturedCount
+            lastSnifferEventTag = eventTag
+        }
+
+        // Track active socket IDs accurately for connection status
         if kind == .lifecycle {
-            if lifecycleState == "open" { self.isConnected = true }
-            if lifecycleState == "close" { self.isConnected = false }
-        } else if kind == .inboundText || kind == .inboundBinary {
-            self.isConnected = true
+            if lifecycleState == "open" {
+                activeSocketIds.insert(socketId)
+                isConnected = true
+            } else if lifecycleState == "close" || lifecycleState == "error" {
+                activeSocketIds.remove(socketId)
+                isConnected = !activeSocketIds.isEmpty
+            }
+        } else if kind == .inboundText || kind == .inboundBinary || kind == .tickBatch {
+            if socketId > 0 {
+                activeSocketIds.insert(socketId)
+            }
+            if !isConnected { isConnected = true }
         }
 
-        let frame = CapturedRawFrame(
+        let envelope = RawSnifferEnvelope(
             kind: kind,
             eventTag: eventTag,
             socketId: socketId,
             url: url,
-            payloadPreview: payloadPreview,
             byteLength: byteLength,
             truncated: truncated,
-            monotonicSec: monotonicArrival
+            monotonicArrivalSec: monotonicArrival,
+            textPayload: textPayload,
+            base64Payload: base64Payload,
+            lifecycleState: lifecycleState,
+            lifecycleCode: lifecycleCode,
+            tickBatchFlushMonoSec: flushMonoSec,
+            tickBatchItems: tickBatchItems,
+            domSnapshot: domSnapshot,
+            domSentimentAsset: domSentimentAsset,
+            domSentimentCallRatio: domSentimentCallRatio,
+            scrollbackStatus: scrollbackStatus,
+            scrollbackDetail: scrollbackDetail,
+            payloadPreview: payloadPreview
         )
+        streamContinuation?.yield(envelope)
+    }
 
-        let configStore = protocolConfigStore
-        let parser = frameParser
-
-        Task { [weak self] in
-            await configStore.appendCapturedFrame(frame)
-
-            var parsedEvents: [QXPassiveEvent] = []
-            switch kind {
-            case .inboundText:
-                if let textPayload {
-                    parsedEvents = await parser.parseTextFrame(textPayload, monotonicArrivalSec: monotonicArrival)
-                }
-            case .inboundBinary:
-                if let base64Payload {
-                    parsedEvents = await parser.parseBinaryBase64(base64Payload, monotonicArrivalSec: monotonicArrival)
-                }
-            case .lifecycle:
-                if lifecycleState == "close" {
-                    await parser.resetQueue()
-                }
-            default:
-                break
-            }
-
-            if !parsedEvents.isEmpty {
-                await MainActor.run { [weak self] in
-                    self?.onPassiveEvents?(parsedEvents)
-                }
-            }
+    private static func mapFrameKind(_ raw: String) -> CapturedFrameKind {
+        switch raw {
+        case "ws_text", "ws_inbound_text":
+            return .inboundText
+        case "ws_binary", "ws_inbound_binary":
+            return .inboundBinary
+        case "ws_ping_sent":
+            return .pingSent
+        case "tick_batch":
+            return .tickBatch
+        case "ws_lifecycle":
+            return .lifecycle
+        case "dom_state":
+            return .domState
+        case "scrollback_status":
+            return .scrollbackStatus
+        case "dom_sentiment_probe":
+            return .domSentimentProbe
+        case "sniffer_ready":
+            return .snifferReady
+        default:
+            return CapturedFrameKind(rawValue: raw) ?? .unknown
         }
+    }
+
+    private static func asDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String { return Double(s) }
+        return nil
     }
 
     // MARK: - WKNavigationDelegate
@@ -258,7 +575,10 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         jetsamReloadCount += 1
+        activeSocketIds.removeAll()
         isConnected = false
+        let parser = frameParser
+        Task { await parser.resetAllQueues() }
         CrashAndErrorLogger.shared.log(.warning, category: "WebView", "WebContent process terminated (Jetsam #\(jetsamReloadCount)) — reloading")
         webView.load(URLRequest(url: lastLoadedURL))
     }

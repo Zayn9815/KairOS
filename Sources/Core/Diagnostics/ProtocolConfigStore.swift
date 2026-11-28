@@ -92,7 +92,11 @@ public struct ProtocolConfig: Sendable, Codable, Equatable {
 public enum CapturedFrameKind: String, Sendable, Codable, Hashable {
     case inboundText = "ws_inbound_text"
     case inboundBinary = "ws_inbound_binary"
+    case pingSent = "ws_ping_sent"
+    case tickBatch = "tick_batch"
     case lifecycle = "ws_lifecycle"
+    case domState = "dom_state"
+    case scrollbackStatus = "scrollback_status"
     case domSentimentProbe = "dom_sentiment_probe"
     case snifferReady = "sniffer_ready"
     case unknown = "unknown"

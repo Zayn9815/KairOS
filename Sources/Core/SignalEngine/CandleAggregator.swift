@@ -13,7 +13,43 @@ public struct FormingCandle: Sendable, Equatable {
     public var priceAtT10: Double?
     public var priceAtT20: Double?
     public var second55Price: Double?
+    public var lateWindowStartPrice: Double?
+    public var lateWindowDurationSec: Double?
     public var tickCount: Int
+
+    public init(
+        symbol: String,
+        timeframe: Timeframe,
+        openTime: TimeInterval,
+        open: Double,
+        high: Double,
+        low: Double,
+        close: Double,
+        priceAtT0: Double? = nil,
+        priceAtT05: Double? = nil,
+        priceAtT10: Double? = nil,
+        priceAtT20: Double? = nil,
+        second55Price: Double? = nil,
+        lateWindowStartPrice: Double? = nil,
+        lateWindowDurationSec: Double? = nil,
+        tickCount: Int = 1
+    ) {
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.openTime = openTime
+        self.open = open
+        self.high = high
+        self.low = low
+        self.close = close
+        self.priceAtT0 = priceAtT0
+        self.priceAtT05 = priceAtT05
+        self.priceAtT10 = priceAtT10
+        self.priceAtT20 = priceAtT20
+        self.second55Price = second55Price
+        self.lateWindowStartPrice = lateWindowStartPrice
+        self.lateWindowDurationSec = lateWindowDurationSec
+        self.tickCount = tickCount
+    }
 
     public func asPreviewClosedCandle(payoutPct: Double?, payoutSource: PayoutSource) -> ClosedCandle {
         ClosedCandle(
@@ -30,15 +66,18 @@ public struct FormingCandle: Sendable, Equatable {
             priceAtT05: priceAtT05,
             priceAtT10: priceAtT10,
             priceAtT20: priceAtT20,
-            second55Price: second55Price
+            second55Price: second55Price,
+            tickCount: tickCount,
+            lateWindowStartPrice: lateWindowStartPrice,
+            lateWindowDurationSec: lateWindowDurationSec
         )
     }
 }
 
-/// Per-selected-pair actor enforcing zero-compute gating for disabled timeframes,
-/// capturing real post-open checkpoints (`priceAtT0`, `t+0.5s`, `t+1.0s`, `t+2.0s`)
-/// and `:55` snapshots (`second55Price` for OTC L5R Toxic Radar), and tracking inter-tick
-/// arrival jitter CV.
+/// Per-selected-pair candle aggregation helper enforcing zero-compute gating for disabled timeframes,
+/// strict out-of-order tick protection (`bucketOpen >= current.openTime`), real post-open checkpoints
+/// (`priceAtT0..T20`), `:55` snapshots (`second55Price`), and late-second window tracking
+/// (`lateWindowStartPrice`, `lateWindowDurationSec`, `tickCount`).
 public actor CandleAggregator {
     public let symbol: String
     private var enabledTimeframes: Set<Timeframe>
@@ -46,16 +85,127 @@ public actor CandleAggregator {
     private var historyByTimeframe: [Timeframe: [ClosedCandle]] = [:]
     private var interTickIntervals: [Double] = []
     private var lastTickMonotonicSec: Double?
-    private let maxCachedBarsPerTimeframe = 320
+    private let maxCachedBarsPerTimeframe = 500
 
     public init(symbol: String, enabledTimeframes: Set<Timeframe>) {
         self.symbol = symbol
         self.enabledTimeframes = enabledTimeframes
     }
 
+    public static func lateWindowDuration(for timeframe: Timeframe) -> Double {
+        timeframe == .s5 ? 1.5 : 3.0
+    }
+
+    /// Pure deterministic single-timeframe candle transition helper shared with `LiveMarketBuffer`.
+    /// Rejects out-of-order ticks whose bucket precedes `current.openTime`.
+    public static func applyTick(
+        _ tick: TickEvent,
+        timeframe: Timeframe,
+        current: FormingCandle?,
+        liveTurboPayoutPct: Double?,
+        liveStandardPayoutPct: Double?
+    ) -> (updatedForming: FormingCandle?, finalized: ClosedCandle?) {
+        guard tick.price.isFinite, tick.price > 0, tick.serverTimestamp.isFinite, tick.serverTimestamp > 0 else {
+            return (current, nil)
+        }
+
+        let width = TimeInterval(timeframe.rawValue)
+        let bucketOpen = floor(tick.serverTimestamp / width) * width
+        let elapsed = max(0.0, tick.serverTimestamp - bucketOpen)
+        let lateWinSec = lateWindowDuration(for: timeframe)
+
+        if var forming = current {
+            // Strict out-of-order tick guard: never corrupt current forming bar with stale ticks
+            guard bucketOpen >= forming.openTime - 0.5 else {
+                return (forming, nil)
+            }
+
+            if bucketOpen > forming.openTime + 0.5 {
+                let payout = (timeframe.rawValue <= 300) ? liveTurboPayoutPct : liveStandardPayoutPct
+                let closed = forming.asPreviewClosedCandle(
+                    payoutPct: payout,
+                    payoutSource: payout != nil ? .liveCaptured : .syntheticFallback
+                )
+                let nextForming = makeFormingCandle(
+                    symbol: tick.symbol,
+                    timeframe: timeframe,
+                    openTime: bucketOpen,
+                    price: tick.price,
+                    elapsed: elapsed,
+                    lateWindowDurationSec: lateWinSec
+                )
+                return (nextForming, closed)
+            }
+
+            forming.high = max(forming.high, tick.price)
+            forming.low = min(forming.low, tick.price)
+            forming.close = tick.price
+            forming.tickCount += 1
+
+            if forming.priceAtT0 == nil && elapsed >= 0.0 {
+                forming.priceAtT0 = tick.price
+            }
+            if forming.priceAtT05 == nil && elapsed >= 0.5 {
+                forming.priceAtT05 = tick.price
+            }
+            if forming.priceAtT10 == nil && elapsed >= 1.0 {
+                forming.priceAtT10 = tick.price
+            }
+            if forming.priceAtT20 == nil && elapsed >= 2.0 {
+                forming.priceAtT20 = tick.price
+            }
+            if forming.second55Price == nil && elapsed >= max(0.0, width - 5.0) {
+                forming.second55Price = tick.price
+            }
+            if forming.lateWindowStartPrice == nil && elapsed >= max(0.0, width - lateWinSec) {
+                forming.lateWindowStartPrice = tick.price
+                forming.lateWindowDurationSec = lateWinSec
+            }
+            return (forming, nil)
+        } else {
+            let fresh = makeFormingCandle(
+                symbol: tick.symbol,
+                timeframe: timeframe,
+                openTime: bucketOpen,
+                price: tick.price,
+                elapsed: elapsed,
+                lateWindowDurationSec: lateWinSec
+            )
+            return (fresh, nil)
+        }
+    }
+
+    public static func makeFormingCandle(
+        symbol: String,
+        timeframe: Timeframe,
+        openTime: TimeInterval,
+        price: Double,
+        elapsed: TimeInterval,
+        lateWindowDurationSec: Double
+    ) -> FormingCandle {
+        let width = TimeInterval(timeframe.rawValue)
+        let enteredLateWindow = elapsed >= max(0.0, width - lateWindowDurationSec)
+        return FormingCandle(
+            symbol: symbol,
+            timeframe: timeframe,
+            openTime: openTime,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            priceAtT0: elapsed <= 0.45 ? price : nil,
+            priceAtT05: elapsed >= 0.5 ? price : nil,
+            priceAtT10: elapsed >= 1.0 ? price : nil,
+            priceAtT20: elapsed >= 2.0 ? price : nil,
+            second55Price: elapsed >= max(0.0, width - 5.0) ? price : nil,
+            lateWindowStartPrice: enteredLateWindow ? price : nil,
+            lateWindowDurationSec: enteredLateWindow ? lateWindowDurationSec : nil,
+            tickCount: 1
+        )
+    }
+
     public func updateEnabledTimeframes(_ timeframes: Set<Timeframe>) {
         self.enabledTimeframes = timeframes
-        // Immediately purge disabled timeframes to enforce zero CPU/memory on disabled TFs
         for tf in Timeframe.allCases where !timeframes.contains(tf) {
             formingByTimeframe.removeValue(forKey: tf)
             historyByTimeframe.removeValue(forKey: tf)
@@ -65,7 +215,8 @@ public actor CandleAggregator {
     public func seedHistory(timeframe: Timeframe, bars: [ClosedCandle]) {
         guard enabledTimeframes.contains(timeframe) else { return }
         let sorted = bars.sorted { $0.openTime < $1.openTime }
-        historyByTimeframe[timeframe] = Array(sorted.suffix(maxCachedBarsPerTimeframe))
+        let cap = timeframe.rawValue <= 60 ? 500 : 300
+        historyByTimeframe[timeframe] = Array(sorted.suffix(min(maxCachedBarsPerTimeframe, cap)))
     }
 
     /// Ingests one tick and returns any newly finalized closed candles across ONLY `enabledTimeframes`.
@@ -90,62 +241,29 @@ public actor CandleAggregator {
         var newlyClosed: [ClosedCandle] = []
 
         for tf in enabledTimeframes {
-            let width = TimeInterval(tf.rawValue)
-            let bucketOpen = floor(tick.serverTimestamp / width) * width
-            let elapsed = tick.serverTimestamp - bucketOpen
-
-            if var current = formingByTimeframe[tf] {
-                if bucketOpen > current.openTime + 0.5 {
-                    let payout = (tf.rawValue <= 300) ? liveTurboPayoutPct : liveStandardPayoutPct
-                    let finalized = current.asPreviewClosedCandle(
-                        payoutPct: payout,
-                        payoutSource: payout != nil ? .liveCaptured : .syntheticFallback
-                    )
-                    newlyClosed.append(finalized)
-                    var hist = historyByTimeframe[tf] ?? []
-                    hist.append(finalized)
-                    if hist.count > maxCachedBarsPerTimeframe {
-                        hist.removeFirst(hist.count - maxCachedBarsPerTimeframe)
-                    }
-                    historyByTimeframe[tf] = hist
-
-                    formingByTimeframe[tf] = makeNewForming(
-                        timeframe: tf,
-                        openTime: bucketOpen,
-                        price: tick.price,
-                        elapsed: elapsed
-                    )
+            let transition = Self.applyTick(
+                tick,
+                timeframe: tf,
+                current: formingByTimeframe[tf],
+                liveTurboPayoutPct: liveTurboPayoutPct,
+                liveStandardPayoutPct: liveStandardPayoutPct
+            )
+            if let updated = transition.updatedForming {
+                formingByTimeframe[tf] = updated
+            }
+            if let finalized = transition.finalized {
+                newlyClosed.append(finalized)
+                var hist = historyByTimeframe[tf] ?? []
+                if hist.last?.openTime == finalized.openTime {
+                    hist[hist.count - 1] = finalized
                 } else {
-                    current.high = max(current.high, tick.price)
-                    current.low = min(current.low, tick.price)
-                    current.close = tick.price
-                    current.tickCount += 1
-
-                    if current.priceAtT0 == nil && elapsed >= 0.0 {
-                        current.priceAtT0 = tick.price
-                    }
-                    if current.priceAtT05 == nil && elapsed >= 0.5 {
-                        current.priceAtT05 = tick.price
-                    }
-                    if current.priceAtT10 == nil && elapsed >= 1.0 {
-                        current.priceAtT10 = tick.price
-                    }
-                    if current.priceAtT20 == nil && elapsed >= 2.0 {
-                        current.priceAtT20 = tick.price
-                    }
-                    // Capture second-55 snapshot on 1m bars (or final 5s of bar) for OTC L5R Toxic Radar
-                    if current.second55Price == nil && elapsed >= (width - 5.0) {
-                        current.second55Price = tick.price
-                    }
-                    formingByTimeframe[tf] = current
+                    hist.append(finalized)
                 }
-            } else {
-                formingByTimeframe[tf] = makeNewForming(
-                    timeframe: tf,
-                    openTime: bucketOpen,
-                    price: tick.price,
-                    elapsed: elapsed
-                )
+                let cap = tf.rawValue <= 60 ? 500 : 300
+                if hist.count > cap {
+                    hist.removeFirst(hist.count - cap)
+                }
+                historyByTimeframe[tf] = hist
             }
         }
 
@@ -191,28 +309,5 @@ public actor CandleAggregator {
         } / n
         let cv = sqrt(max(0.0, variance)) / mean
         return cv.isFinite ? max(0.0, min(3.0, cv)) : 0.25
-    }
-
-    private func makeNewForming(
-        timeframe: Timeframe,
-        openTime: TimeInterval,
-        price: Double,
-        elapsed: TimeInterval
-    ) -> FormingCandle {
-        FormingCandle(
-            symbol: symbol,
-            timeframe: timeframe,
-            openTime: openTime,
-            open: price,
-            high: price,
-            low: price,
-            close: price,
-            priceAtT0: elapsed <= 0.45 ? price : nil,
-            priceAtT05: elapsed >= 0.5 ? price : nil,
-            priceAtT10: elapsed >= 1.0 ? price : nil,
-            priceAtT20: elapsed >= 2.0 ? price : nil,
-            second55Price: elapsed >= (TimeInterval(timeframe.rawValue) - 5.0) ? price : nil,
-            tickCount: 1
-        )
     }
 }

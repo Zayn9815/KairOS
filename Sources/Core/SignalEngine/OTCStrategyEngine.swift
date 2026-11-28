@@ -11,6 +11,29 @@ import Foundation
 ///    `ToxicScore < 35`, `OTCCrowdTrapShield` clear, expanding EMA(9/20) pullback + bounce + RSI(14)
 ///    turning inside `42...58`, optional 30m/1h EMA + Linear Regression `R^2 > 0.65` bias).
 public enum OTCStrategyEngine {
+    public static func evaluateConfluence(
+        symbol: String,
+        candles: [ClosedCandle],
+        timeframe: Timeframe,
+        htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
+        recentTicks: [RawTick] = [],
+        requestedExpiry: ExpiryHorizon = .s60,
+        serverNow: TimeInterval? = nil,
+        crowdTrapReading: CrowdTrapReading? = nil
+    ) -> ConfluenceEvaluation {
+        OrthogonalConfluenceEngine.evaluate(
+            symbol: symbol,
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: .otc,
+            htfCandlesByTimeframe: htfCandlesByTimeframe,
+            recentTicks: recentTicks,
+            requestedExpiry: requestedExpiry,
+            serverNow: serverNow,
+            crowdTrapReading: crowdTrapReading
+        )
+    }
+
     public static func evaluate(
         candles: [ClosedCandle],
         timeframe: Timeframe,
@@ -18,14 +41,49 @@ public enum OTCStrategyEngine {
         toxicReading: ToxicRadarReading,
         crowdTrapReading: CrowdTrapReading,
         higherTimeframeCandles: [ClosedCandle] = [],
-        expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator()
+        expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator(),
+        htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
+        recentTicks: [RawTick] = []
     ) -> TechnicalSetupProposal? {
-        guard timeframe == .m1 || timeframe == .m5 else { return nil }
         guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
         guard toxicReading.score < OTCToxicPairRadar.toxicAutoSkipThreshold else { return nil }
 
-        // Caution band (35...64) raises minimum setupQualityScore from 75 to 85
+        // Caution band (35...64) raises minimum setupQualityScore from 75 to 85 (or N_eff >= 4)
         let minQualityScore: Double = (toxicReading.band == .caution) ? 85.0 : 75.0
+
+        var mergedHTF = htfCandlesByTimeframe
+        if !higherTimeframeCandles.isEmpty && mergedHTF[.m30] == nil {
+            mergedHTF[.m30] = higherTimeframeCandles
+        }
+        let symbol = candles.last?.symbol ?? ""
+        let conf = OrthogonalConfluenceEngine.evaluate(
+            symbol: symbol,
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: .otc,
+            htfCandlesByTimeframe: mergedHTF,
+            recentTicks: recentTicks,
+            requestedExpiry: timeframe.isUltraShortManualOnly ? (timeframe == .s5 ? .s5 : .s30) : .s300,
+            crowdTrapReading: crowdTrapReading
+        )
+        if let dir = conf.direction, let strat = conf.primaryStrategyID {
+            let passesCautionBand = (toxicReading.band != .caution) || (conf.effectiveConfirmations >= 4)
+            if passesCautionBand {
+                let labels = conf.alignedItems.map(\.label).joined(separator: " • ")
+                return TechnicalSetupProposal(
+                    strategyID: strat,
+                    direction: dir,
+                    desiredExpiry: conf.desiredExpiry,
+                    setupQualityScore: Double(conf.confluencePct),
+                    hasConfirmedSweepReclaimWick: conf.hasConfirmedSweepReclaimWick,
+                    rationale: "\(conf.tier?.displayLabel ?? "HIGH") (\(conf.confluencePct)%) • \(labels)"
+                )
+            }
+        }
+
+        guard timeframe.rawValue >= Timeframe.m1.rawValue && timeframe.rawValue <= Timeframe.m10.rawValue else {
+            return nil
+        }
 
         if regime.regime == .meanReverting {
             return evaluateExhaustionFade(

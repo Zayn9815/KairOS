@@ -31,10 +31,8 @@ public enum LiveSignalAction: String, Sendable, Equatable {
     case blocked = "BLOCKED"
 }
 
-/// Complete plain-English live signal readout surfaced on the Split-Deck HUD.
-/// Real-money mode ALWAYS stays locked behind the N>=200 + Holm-Bonferroni verified gate.
-/// On Demo accounts, when `showDemoLiveSignalPreview` is ON, live technical BUY/SELL signals
-/// display immediately while all shields (Pin-Risk, Toxic Radar, Crowd-Trap) remain active.
+/// Thin compatibility adapter surfaced on legacy Split-Deck HUD until Session 2 retires it.
+/// Backed strictly by the KairOS v2 anti-repaint locked FSM (zero raw-tick flipper).
 public struct LiveSignalReadout: Sendable, Equatable {
     public let action: LiveSignalAction
     public let headline: String
@@ -56,8 +54,10 @@ public struct LiveSignalReadout: Sendable, Equatable {
 }
 
 /// Central `@MainActor @Observable` orchestration hub connecting passive Quotex telemetry,
-/// clock sync, fail-closed health watchdog, candle aggregators, Layer 0–4 v1.3 quant pipeline,
-/// shadow grading, isolated Demo/Real RiskGuards, PiP HUD, and Haptics/Voice feedback.
+/// clock sync, fail-closed health watchdog, `LiveMarketBuffer`, `HTFSynthesizer`,
+/// KairOS v2 `QuantMathEngine` / `OrthogonalConfluenceEngine` / `SafeMarginTracker` /
+/// `MultiPairRadarEngine`, anti-repaint `ArmingStateMachine`, shadow grading, isolated
+/// Demo/Real `SessionRiskGuard`, PiP HUD, and Haptics/Voice feedback.
 @MainActor
 @Observable
 public final class SignalOrchestrator {
@@ -71,7 +71,7 @@ public final class SignalOrchestrator {
     public private(set) var demoBalance: Double = 10_000.0
     public private(set) var healthState: TelemetryHealthState = .healthy
     public private(set) var clockSyncStatus: ClockSyncStatus = .unsynced(samplesCollected: 0)
-    public private(set) var armingState: ArmingState = .scanning
+    public private(set) var armingState: ArmingState = .idle
     public private(set) var riskState: SessionRiskState = .active(recommendedStakeFraction: 0.0)
     public private(set) var activeExpiryValidation: ExpiryValidationResult?
     public private(set) var activeNewsBlackout: MacroNewsEvent?
@@ -83,6 +83,21 @@ public final class SignalOrchestrator {
     public private(set) var isAuthenticated: Bool = false
     public private(set) var showDemoLiveSignalPreview: Bool = true
     public private(set) var liveSignalReadout: LiveSignalReadout = .initial
+
+    // MARK: - KairOS v2 Observable Engine State (Consumed by Session 2 UI)
+    public private(set) var sessionEpoch: UInt64 = 0
+    public private(set) var lockedSignal: LockedSignal?
+    public private(set) var lastConfluenceEvaluation: ConfluenceEvaluation?
+    public private(set) var radarEntries: [PairRadarEntry] = []
+    public private(set) var scanTimeframeSelection: ScanTimeframeSelection = .auto
+    public private(set) var recoveryPolicy: RecoveryPolicy = .singleSniper
+    public private(set) var minPayoutRatio: Double = BinaryExpiryCalculator.defaultMinPayoutRatio
+    public private(set) var historyTargetBars: Int = 200
+    public private(set) var scrollbackStatusMessage: String?
+    public private(set) var lastDOMSnapshot: DOMStateSnapshot?
+    public private(set) var wsRttMs: Double?
+    public private(set) var tickLatencyMs: Double?
+    public private(set) var serverClockOffsetMs: Double?
 
     // MARK: - Dependencies
     private let marketDataStore: MarketDataStore
@@ -97,7 +112,7 @@ public final class SignalOrchestrator {
     private let externalFeeds: ExternalFeedsClient
     private let healthMonitor: TelemetryHealthMonitor
     private let clockSync: ServerClockSync
-    private let expiryCalculator: BinaryExpiryCalculator
+    private var expiryCalculator: BinaryExpiryCalculator
     private let exposureGuard: ExposureCorrelationGuard
     private let armingFSM: ArmingStateMachine
     private let intrabarEvaluator: IntrabarEvaluator
@@ -107,15 +122,28 @@ public final class SignalOrchestrator {
     private let feedbackEngine: AlertFeedbackEngine
     private let pipCoordinator: PiPHUDCoordinator
 
+    // KairOS v2 Subsystems
+    public let liveMarketBuffer: LiveMarketBuffer
+    public let htfSynthesizer: HTFSynthesizer
+    public let safeMarginTracker: SafeMarginTracker
+    public let multiPairRadar: MultiPairRadarEngine
+    public let newsShockTracker: LiveNewsShockTracker
+
     // MARK: - Internal Runtime State
     private var activeConfig: ProtocolConfig = .default
     private var aggregators: [String: CandleAggregator] = [:]
     private var crowdCallRatioBySymbol: [String: Double] = [:]
     private var activeOpenTrades: [(orderID: String, symbol: String, direction: TradeDirection)] = []
     private var passiveUIExpiryBySymbol: [String: TimeInterval] = [:]
+    private var passiveUIExpiryModeBySymbol: [String: ExpiryMode] = [:]
+    private var passiveUIDurationBySymbol: [String: Int] = [:]
     private var lastSelectedTickMonotonic: Double = ServerClockSync.monotonicNowSeconds()
-    private var lastCountdownTimer: Timer?
     private var lastSSID: String = ""
+    @ObservationIgnored private var lastHUDPushMonotonic: Double = 0.0
+    @ObservationIgnored private nonisolated(unsafe) var housekeepingTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var activeScanTask: Task<Void, Never>?
+
+    private static let minHUDPushIntervalSec: Double = 0.25 // <= 4 Hz HUD throttle
 
     public init(
         marketDataStore: MarketDataStore,
@@ -132,7 +160,12 @@ public final class SignalOrchestrator {
         clockSync: ServerClockSync,
         thermalMonitor: ThermalBudgetMonitor,
         feedbackEngine: AlertFeedbackEngine,
-        pipCoordinator: PiPHUDCoordinator
+        pipCoordinator: PiPHUDCoordinator,
+        liveMarketBuffer: LiveMarketBuffer = LiveMarketBuffer(),
+        htfSynthesizer: HTFSynthesizer = HTFSynthesizer(),
+        safeMarginTracker: SafeMarginTracker = SafeMarginTracker(),
+        multiPairRadar: MultiPairRadarEngine = MultiPairRadarEngine(),
+        newsShockTracker: LiveNewsShockTracker = LiveNewsShockTracker()
     ) {
         self.marketDataStore = marketDataStore
         self.shadowSignalStore = shadowSignalStore
@@ -155,10 +188,20 @@ public final class SignalOrchestrator {
         self.thermalMonitor = thermalMonitor
         self.feedbackEngine = feedbackEngine
         self.pipCoordinator = pipCoordinator
+        self.liveMarketBuffer = liveMarketBuffer
+        self.htfSynthesizer = htfSynthesizer
+        self.safeMarginTracker = safeMarginTracker
+        self.multiPairRadar = multiPairRadar
+        self.newsShockTracker = newsShockTracker
 
         bridgeController.setPassiveEventHandler { [weak self] events in
             self?.handlePassiveEvents(events)
         }
+    }
+
+    deinit {
+        housekeepingTask?.cancel()
+        activeScanTask?.cancel()
     }
 
     // MARK: - Startup & Lifecycle
@@ -178,8 +221,31 @@ public final class SignalOrchestrator {
         if let rawPreview = try? await marketDataStore.getMeta(.demoLiveSignalPreview) {
             self.showDemoLiveSignalPreview = (rawPreview != "0")
         }
+        if let rawPolicy = try? await marketDataStore.getMeta(.recoveryPolicy),
+           let policy = RecoveryPolicy(rawValue: rawPolicy)
+        {
+            self.recoveryPolicy = policy
+        }
+        if let rawMinPayout = try? await marketDataStore.getMeta(.minPayoutRatio),
+           let ratio = Double(rawMinPayout), ratio.isFinite
+        {
+            self.minPayoutRatio = min(
+                BinaryExpiryCalculator.minPayoutRatioRange.upperBound,
+                max(BinaryExpiryCalculator.minPayoutRatioRange.lowerBound, ratio)
+            )
+            self.expiryCalculator = BinaryExpiryCalculator(minPayoutRatio: self.minPayoutRatio)
+        }
+        if let rawTarget = try? await marketDataStore.getMeta(.historyTargetBars),
+           let target = Int(rawTarget), target >= 60, target <= 500
+        {
+            self.historyTargetBars = target
+        }
+
         try? await demoRiskGuard.hydrate()
         try? await realRiskGuard.hydrate()
+        try? await demoRiskGuard.setRecoveryPolicy(recoveryPolicy)
+        try? await realRiskGuard.setRecoveryPolicy(recoveryPolicy)
+
         await externalFeeds.setReferenceTickHandler { [weak self] tick in
             Task { @MainActor [weak self] in
                 self?.handlePassiveEvents([.tick(tick)])
@@ -189,8 +255,18 @@ public final class SignalOrchestrator {
         await rebuildActiveAggregators()
         await refreshRiskState()
         recomputeLiveSignalReadout()
-        startOneSecondHousekeepingTimer()
-        CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "SignalOrchestrator started (mode=\(scanMode.rawValue), demoPreview=\(showDemoLiveSignalPreview))")
+        startHousekeepingLoop()
+        CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "SignalOrchestrator v2 started (mode=\(scanMode.rawValue), policy=\(recoveryPolicy.rawValue))")
+    }
+
+    public func stop() {
+        housekeepingTask?.cancel()
+        housekeepingTask = nil
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        bridgeController.stopAutoScrollback()
+        let sync = clockSync
+        Task { await sync.stopNetworkPathMonitoring() }
     }
 
     public func reloadConfig(_ config: ProtocolConfig) async {
@@ -201,7 +277,7 @@ public final class SignalOrchestrator {
         if scanMode == .focus {
             await socketActor.enforceFocusModeIdle()
         }
-        pushHUDModelToPiP()
+        pushHUDModelToPiP(force: true)
     }
 
     public func handleScenePhase(_ phase: ScenePhase) {
@@ -211,6 +287,7 @@ public final class SignalOrchestrator {
                 await socketActor.disconnectForForegroundActive()
                 await clockSync.resetForNetworkChange()
                 await externalFeeds.refreshMacroNewsIfNeeded()
+                await onHousekeepingTick()
             }
         case .background:
             Task {
@@ -234,13 +311,99 @@ public final class SignalOrchestrator {
         Task { await rebuildActiveAggregators() }
     }
 
-    // MARK: - User Scan Selection & Settings Actions
+    // MARK: - KairOS v2 Settings & Manual Actions
+
+    public func setScanTimeframeSelection(_ selection: ScanTimeframeSelection) async {
+        self.scanTimeframeSelection = selection
+        advanceSessionEpoch(for: activeChartSymbol)
+        pushHUDModelToPiP(force: true)
+    }
+
+    public func setRecoveryPolicy(_ policy: RecoveryPolicy) async {
+        self.recoveryPolicy = policy
+        try? await marketDataStore.setMeta(.recoveryPolicy, value: policy.rawValue)
+        try? await demoRiskGuard.setRecoveryPolicy(policy)
+        try? await realRiskGuard.setRecoveryPolicy(policy)
+        await refreshRiskState()
+    }
+
+    public func setMinPayoutRatio(_ ratio: Double) async {
+        let clamped = min(
+            BinaryExpiryCalculator.minPayoutRatioRange.upperBound,
+            max(BinaryExpiryCalculator.minPayoutRatioRange.lowerBound, ratio)
+        )
+        self.minPayoutRatio = clamped
+        self.expiryCalculator = BinaryExpiryCalculator(minPayoutRatio: clamped)
+        try? await marketDataStore.setMeta(.minPayoutRatio, value: String(format: "%.3f", clamped))
+    }
+
+    public func setHistoryTargetBars(_ target: Int) async {
+        let clamped = max(60, min(500, target))
+        self.historyTargetBars = clamped
+        try? await marketDataStore.setMeta(.historyTargetBars, value: String(clamped))
+    }
+
+    public func requestAutoScrollback() {
+        guard !activeChartSymbol.isEmpty else { return }
+        let loaded = diagnosticsBySymbol[activeChartSymbol]?.barsCollectedM1 ?? 0
+        bridgeController.startAutoScrollback(targetBars: historyTargetBars, initialLoadedBars: loaded)
+    }
+
+    public func stopAutoScrollback() {
+        bridgeController.stopAutoScrollback()
+    }
+
+    /// Explicit user Reset tap: clears the active locked signal and returns FSM to `.idle`.
+    public func resetLockedSignal() async {
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        if let locked = lockedSignal {
+            await safeMarginTracker.clear(key: locked.key)
+        }
+        self.lockedSignal = nil
+        self.latestConfirmedOrArmedSignal = nil
+        self.armingState = await armingFSM.resetActiveLock()
+        pushHUDModelToPiP(force: true)
+    }
+
+    /// Explicit user Scan action on the active chart symbol.
+    public func triggerManualScan() async {
+        let symbol = activeChartSymbol
+        guard !symbol.isEmpty, let inst = instrumentsBySymbol[symbol] else {
+            self.armingState = await armingFSM.setNoSignalFound(.other("Open any Quotex chart to scan"))
+            pushHUDModelToPiP(force: true)
+            return
+        }
+        let tf = resolveActiveScanTimeframe(for: symbol)
+        let key = InstrumentKey(symbol: symbol, timeframe: tf, marketKind: inst.marketKind)
+        var bars = await liveMarketBuffer.closedCandles(for: key)
+        if bars.isEmpty, let agg = aggregators[symbol] {
+            bars = await agg.closedCandles(for: tf)
+        }
+        if bars.isEmpty, let hydrated = try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: tf, limit: 300) {
+            bars = hydrated
+        }
+        guard let lastBar = bars.last else {
+            self.armingState = await armingFSM.setLoadingHistory(loaded: bars.count, target: historyTargetBars)
+            pushHUDModelToPiP(force: true)
+            return
+        }
+        await runEpochFencedScan(
+            symbol: symbol,
+            timeframe: tf,
+            bar: lastBar,
+            instrument: inst,
+            tickSource: diagnosticsBySymbol[symbol]?.tickSource ?? .sniffer,
+            capturedEpoch: sessionEpoch
+        )
+    }
+
+    // MARK: - User Scan Selection & Legacy Settings Actions
 
     public func setDemoLiveSignalPreview(_ enabled: Bool) async {
         self.showDemoLiveSignalPreview = enabled
         try? await marketDataStore.setMeta(.demoLiveSignalPreview, value: enabled ? "1" : "0")
         recomputeLiveSignalReadout()
-        CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "Demo Live Signal Preview set to \(enabled)")
     }
 
     public func setScanMode(_ mode: ScanMode) async {
@@ -249,17 +412,16 @@ public final class SignalOrchestrator {
         if mode == .focus {
             await socketActor.enforceFocusModeIdle()
         }
-        self.armingState = await armingFSM.onSelectedPairChanged()
+        advanceSessionEpoch(for: activeChartSymbol)
         await rebuildActiveAggregators()
-        pushHUDModelToPiP()
+        pushHUDModelToPiP(force: true)
     }
 
     public func toggleScanPair(instrument: InstrumentInfo) async {
         if let existingIdx = selectedPairs.firstIndex(where: { $0.symbol == instrument.symbol }) {
             let removed = selectedPairs.remove(at: existingIdx)
             try? await marketDataStore.removeSelectedPair(symbol: removed.symbol)
-            aggregators.removeValue(forKey: removed.symbol)
-            await intrabarEvaluator.reset(symbol: removed.symbol)
+            await pruneSymbolState(removed.symbol)
         } else {
             guard selectedPairs.count < MarketDataStore.maxPinnedWatchlistPairs else { return }
             let config = SelectedPairConfig(
@@ -275,7 +437,7 @@ public final class SignalOrchestrator {
         }
         self.armingState = await armingFSM.onSelectedPairChanged()
         await rebuildActiveAggregators()
-        pushHUDModelToPiP()
+        pushHUDModelToPiP(force: true)
     }
 
     public func updatePairTimeframes(symbol: String, timeframes: Set<Timeframe>) async {
@@ -324,6 +486,7 @@ public final class SignalOrchestrator {
     public func resetDemoSandbox() async throws {
         try await demoLedgerStore.resetDemoSandbox()
         try await demoRiskGuard.hydrate()
+        try await demoRiskGuard.setRecoveryPolicy(recoveryPolicy)
         await refreshRiskState()
     }
 
@@ -367,27 +530,39 @@ public final class SignalOrchestrator {
                     for item in list where isSymbolActivelyScanned(item.symbol) {
                         try? await marketDataStore.recordPayoutCapture(item)
                     }
+                    await refreshRadarSnapshot()
                 }
 
             case .activeChartSymbolChanged(let symbol):
-                if activeChartSymbol != symbol {
+                if activeChartSymbol != symbol && !symbol.isEmpty {
+                    let oldSymbol = activeChartSymbol
                     activeChartSymbol = symbol
+                    advanceSessionEpoch(for: symbol)
+                    bridgeController.resetHistoryProgress()
                     Task {
-                        self.armingState = await armingFSM.onSelectedPairChanged()
+                        if !oldSymbol.isEmpty && !isSymbolActivelyScanned(oldSymbol) {
+                            await pruneSymbolState(oldSymbol)
+                        }
                         await rebuildActiveAggregators()
-                        pushHUDModelToPiP()
+                        await pushHistoryProgressToBridge(for: symbol)
+                        pushHUDModelToPiP(force: true)
                     }
                 }
 
-            case .uiSettingsApplied(let symbol, let expiryTS, _, _):
+            case .uiSettingsApplied(let symbol, let expiryTS, let expiryMode, let durationSeconds):
                 if expiryTS > 0 {
                     passiveUIExpiryBySymbol[symbol] = expiryTS
+                }
+                passiveUIExpiryModeBySymbol[symbol] = expiryMode
+                if let dur = durationSeconds, dur > 0 {
+                    passiveUIDurationBySymbol[symbol] = dur
                 }
 
             case .depthSentimentUpdated(let symbol, let callRatio):
                 crowdCallRatioBySymbol[symbol] = callRatio
                 if activeChartSymbol.isEmpty {
                     activeChartSymbol = symbol
+                    advanceSessionEpoch(for: symbol)
                     Task { await rebuildActiveAggregators() }
                 }
 
@@ -395,11 +570,19 @@ public final class SignalOrchestrator {
                 ingestTick(tick)
 
             case .historyChunk(let symbol, let timeframe, _, let bars):
+                let capturedEpoch = sessionEpoch
+                let marketKind = instrumentsBySymbol[symbol]?.marketKind
+                    ?? (symbol.lowercased().contains("_otc") ? .otc : .live)
                 Task {
                     try? await historyPaginator.ingestPassiveHistoryChunk(symbol: symbol, timeframe: timeframe, bars: bars)
+                    let stored = (try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: timeframe, limit: 500)) ?? bars
+                    let key = InstrumentKey(symbol: symbol, timeframe: timeframe, marketKind: marketKind)
+                    await liveMarketBuffer.seedHistory(key: key, bars: stored, epoch: nil)
                     if let agg = aggregators[symbol] {
-                        let stored = (try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: timeframe, limit: 300)) ?? bars
                         await agg.seedHistory(timeframe: timeframe, bars: stored)
+                    }
+                    if symbol == self.activeChartSymbol && capturedEpoch == self.sessionEpoch {
+                        await pushHistoryProgressToBridge(for: symbol)
                     }
                 }
 
@@ -414,7 +597,7 @@ public final class SignalOrchestrator {
                             stake: stake, openTime: openTime, expiryTime: expiryTime
                         )
                         _ = try? await demoRiskGuard.onPassiveOrderOpened(
-                            stake: stake, equity: demoBalance, nowServerEpoch: serverNow
+                            symbol: symbol, stake: stake, equity: demoBalance, nowServerEpoch: serverNow
                         )
                     } else {
                         try? await realLedgerStore.recordPassiveFill(
@@ -422,32 +605,65 @@ public final class SignalOrchestrator {
                             stake: stake, openTime: openTime, expiryTime: expiryTime
                         )
                         _ = try? await realRiskGuard.onPassiveOrderOpened(
-                            stake: stake, equity: liveBalance, nowServerEpoch: serverNow
+                            symbol: symbol, stake: stake, equity: liveBalance, nowServerEpoch: serverNow
                         )
                     }
                     await refreshRiskState()
                 }
 
             case .orderClosed(let orderID, let profit, let isWin, let isDemo):
+                let closedSymbol = activeOpenTrades.first(where: { $0.orderID == orderID })?.symbol ?? activeChartSymbol
                 activeOpenTrades.removeAll { $0.orderID == orderID }
                 Task {
                     let serverNow = await clockSync.currentServerTime()
                     if isDemo {
                         try? await demoLedgerStore.settlePassiveFill(orderID: orderID, profit: profit, isWin: isWin)
                         _ = try? await demoRiskGuard.onPassiveOrderClosed(
-                            profit: profit, isWin: isWin, equity: demoBalance, nowServerEpoch: serverNow
+                            symbol: closedSymbol, profit: profit, isWin: isWin, equity: demoBalance, nowServerEpoch: serverNow
                         )
                     } else {
                         try? await realLedgerStore.settlePassiveFill(orderID: orderID, profit: profit, isWin: isWin)
                         _ = try? await realRiskGuard.onPassiveOrderClosed(
-                            profit: profit, isWin: isWin, equity: liveBalance, nowServerEpoch: serverNow
+                            symbol: closedSymbol, profit: profit, isWin: isWin, equity: liveBalance, nowServerEpoch: serverNow
                         )
                     }
                     await refreshRiskState()
                 }
 
             case .engineIOPong(let rtt):
-                Task { await clockSync.ingestPingRTT(rtt) }
+                Task {
+                    await clockSync.ingestPingRTT(rtt)
+                    self.wsRttMs = await clockSync.wsRttMs()
+                }
+
+            case .domState(let snapshot):
+                self.lastDOMSnapshot = snapshot
+                let targetSym = snapshot.symbol ?? activeChartSymbol
+                if !targetSym.isEmpty {
+                    if let ratio = snapshot.crowdCallRatio {
+                        crowdCallRatioBySymbol[targetSym] = ratio
+                    }
+                    if let mode = snapshot.expiryMode {
+                        passiveUIExpiryModeBySymbol[targetSym] = mode
+                    }
+                    if let dur = snapshot.durationSec, dur > 0 {
+                        passiveUIDurationBySymbol[targetSym] = dur
+                    }
+                }
+
+            case .scrollbackStatus(let status, let detail):
+                self.scrollbackStatusMessage = detail?.isEmpty == false ? "\(status): \(detail!)" : status
+                Task {
+                    let loaded = diagnosticsBySymbol[activeChartSymbol]?.barsCollectedM1 ?? 0
+                    if status == "running" || status == "progress" {
+                        self.armingState = await armingFSM.setAutoScrolling(attempt: 1)
+                    } else if status == "manual_required" {
+                        self.armingState = await armingFSM.setManualScrollRequired(loaded: loaded, target: historyTargetBars)
+                    } else if status == "completed" {
+                        self.armingState = await armingFSM.setScanning(phase: .evaluatingQuant)
+                    }
+                    pushHUDModelToPiP(force: true)
+                }
 
             case .parseAnomaly(let eventName, let detail):
                 Task {
@@ -461,19 +677,63 @@ public final class SignalOrchestrator {
                         feedbackEngine.triggerToxicOrHealthWarning(reason: reason)
                     }
                     await refreshRiskState()
-                    pushHUDModelToPiP()
+                    pushHUDModelToPiP(force: true)
                 }
             }
         }
     }
 
-    // MARK: - Tick Processing & Full Layer 0–4 Evaluation
+    // MARK: - Epoch Fencing & Context Switching
+
+    private func advanceSessionEpoch(for newSymbol: String) {
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        lockedSignal = nil
+        latestConfirmedOrArmedSignal = nil
+        lastConfluenceEvaluation = nil
+
+        let buf = liveMarketBuffer
+        let tracker = safeMarginTracker
+        let fsm = armingFSM
+        Task {
+            await buf.switchContext(to: newSymbol, epoch: epoch)
+            await tracker.switchEpoch(epoch)
+            self.armingState = await fsm.switchEpoch(epoch)
+        }
+    }
+
+    private func pruneSymbolState(_ symbol: String) async {
+        aggregators.removeValue(forKey: symbol)
+        diagnosticsBySymbol.removeValue(forKey: symbol)
+        crowdCallRatioBySymbol.removeValue(forKey: symbol)
+        passiveUIExpiryBySymbol.removeValue(forKey: symbol)
+        passiveUIExpiryModeBySymbol.removeValue(forKey: symbol)
+        passiveUIDurationBySymbol.removeValue(forKey: symbol)
+        await intrabarEvaluator.reset(symbol: symbol)
+        await liveMarketBuffer.pruneSymbol(symbol)
+        await clockSync.pruneSymbol(symbol)
+        await newsShockTracker.pruneSymbol(symbol)
+        await multiPairRadar.pruneSymbol(symbol)
+    }
+
+    // MARK: - Tick Processing & Full KairOS v2 Pipeline
 
     private func ingestTick(_ tick: TickEvent) {
-        // In Focus Mode, passively adopt whichever symbol the Quotex chart streams if unset
+        // Focus Mode passive symbol adoption increments sessionEpoch synchronously
         if scanMode == .focus && tick.source == .sniffer && activeChartSymbol != tick.symbol {
+            let previous = activeChartSymbol
             activeChartSymbol = tick.symbol
-            Task { await rebuildActiveAggregators() }
+            advanceSessionEpoch(for: tick.symbol)
+            bridgeController.resetHistoryProgress()
+            Task {
+                if !previous.isEmpty && !isSymbolActivelyScanned(previous) {
+                    await pruneSymbolState(previous)
+                }
+                await rebuildActiveAggregators()
+                await pushHistoryProgressToBridge(for: tick.symbol)
+            }
         }
 
         // Synthesize minimal InstrumentInfo if ticks arrive before instruments/list
@@ -505,12 +765,25 @@ public final class SignalOrchestrator {
             }
         }()
 
+        let capturedEpoch = sessionEpoch
+        var bufferTimeframes: Set<Timeframe> = [.m1, .m5]
+        if let manualTF = scanTimeframeSelection.manualTimeframe {
+            bufferTimeframes.insert(manualTF)
+        }
+        if let pairCfg = selectedPairs.first(where: { $0.symbol == tick.symbol }) {
+            bufferTimeframes.formUnion(pairCfg.enabledTimeframes)
+        }
+
         Task {
             await clockSync.ingestTick(
+                symbol: tick.symbol,
                 serverTimestamp: tick.serverTimestamp,
                 monotonicArrivalSec: tick.monotonicArrivalSec
             )
             self.clockSyncStatus = await clockSync.syncStatus()
+            self.tickLatencyMs = await clockSync.tickLatencyMs()
+            self.serverClockOffsetMs = await clockSync.serverClockOffsetMs()
+
             await protocolConfigStore.recordPairTick(
                 symbol: tick.symbol,
                 displayName: inst.displayName,
@@ -518,21 +791,51 @@ public final class SignalOrchestrator {
                 source: badge
             )
 
-            guard let agg = aggregators[tick.symbol] else { return }
-            let closedBars = await agg.ingestTick(
+            // Update LiveMarketBuffer + legacy CandleAggregator
+            let bufferClosed = await liveMarketBuffer.ingestTick(
                 tick,
+                marketKind: inst.marketKind,
+                timeframes: bufferTimeframes,
                 liveTurboPayoutPct: inst.turboPayoutPct,
-                liveStandardPayoutPct: inst.standardPayoutPct
+                liveStandardPayoutPct: inst.standardPayoutPct,
+                epoch: nil
             )
+            var aggClosed: [ClosedCandle] = []
+            if let agg = aggregators[tick.symbol] {
+                aggClosed = await agg.ingestTick(
+                    tick,
+                    liveTurboPayoutPct: inst.turboPayoutPct,
+                    liveStandardPayoutPct: inst.standardPayoutPct
+                )
+            }
 
-            // Update sparkline closes & lightweight live readout
-            var diag = diagnosticsBySymbol[tick.symbol]
+            // Live Safe-Margin update on active locked signal (monotone-terminal latching)
+            if let locked = self.lockedSignal, locked.symbol == tick.symbol {
+                let serverNow = (await clockSync.currentServerTime()) ?? tick.serverTimestamp
+                let nextMargin = await safeMarginTracker.evaluate(
+                    signal: locked,
+                    currentPrice: tick.price,
+                    serverNow: serverNow
+                )
+                if nextMargin != locked.safeMargin {
+                    if let updated = await armingFSM.updateSafeMargin(for: locked.key, safeMargin: nextMargin) {
+                        self.lockedSignal = updated
+                        self.armingState = .lockedSignal(updated)
+                        pushHUDModelToPiP(force: nextMargin.isTerminal)
+                    }
+                }
+            }
+
+            // Update lightweight diagnostics snapshot
+            let diag = diagnosticsBySymbol[tick.symbol]
             var spark = diag?.recentCloses ?? []
             spark.append(tick.price)
             if spark.count > 48 { spark.removeFirst(spark.count - 48) }
 
-            let m1Count = await agg.closedCandles(for: .m1).count
-            let m5Count = await agg.closedCandles(for: .m5).count
+            let m1Key = InstrumentKey(symbol: tick.symbol, timeframe: .m1, marketKind: inst.marketKind)
+            let m5Key = InstrumentKey(symbol: tick.symbol, timeframe: .m5, marketKind: inst.marketKind)
+            let m1Count = await liveMarketBuffer.candleCount(for: m1Key)
+            let m5Count = await liveMarketBuffer.candleCount(for: m5Key)
 
             diagnosticsBySymbol[tick.symbol] = PairLiveDiagnostics(
                 symbol: tick.symbol,
@@ -551,411 +854,619 @@ public final class SignalOrchestrator {
                 barsCollectedM5: m5Count,
                 updatedAt: tick.serverTimestamp
             )
-            if tick.symbol == activeChartSymbol {
-                recomputeLiveSignalReadout()
-            }
 
-            // Persist & evaluate any newly closed candles
-            if !closedBars.isEmpty {
-                try? await marketDataStore.upsertCandles(closedBars)
-                for bar in closedBars {
+            // WAL persist & evaluate newly closed candles
+            let closedToPersist = !bufferClosed.isEmpty ? bufferClosed : aggClosed
+            if !closedToPersist.isEmpty {
+                try? await marketDataStore.upsertCandles(closedToPersist)
+                for bar in closedToPersist {
                     try? await shadowSignalStore.gradeExpiredSignals(
                         symbol: bar.symbol,
                         expiryTime: bar.openTime + Double(bar.timeframe.rawValue),
                         closePrice: bar.close
                     )
-                    await evaluateClosedBar(bar, instrument: inst, tickSource: tick.source, aggregator: agg)
+                    if bar.symbol == self.activeChartSymbol {
+                        let scanTF = resolveActiveScanTimeframe(for: bar.symbol)
+                        if bar.timeframe == scanTF || (scanTimeframeSelection == .auto && bar.timeframe == .m1) {
+                            launchEpochFencedScan(
+                                symbol: bar.symbol,
+                                timeframe: bar.timeframe,
+                                bar: bar,
+                                instrument: inst,
+                                tickSource: tick.source,
+                                capturedEpoch: capturedEpoch
+                            )
+                        }
+                    }
                 }
             }
 
-            // Evaluate experimental CURRENT_CANDLE if enabled (never 1m)
-            if activeConfig.enableExperimentalCurrentCandle && thermalMonitor.policy.allowCurrentCandle {
-                await evaluateIntrabarIfApplicable(
-                    symbol: tick.symbol,
-                    instrument: inst,
-                    tick: tick,
-                    aggregator: agg
-                )
+            // Throttled <= 4 Hz HUD refresh
+            if tick.symbol == activeChartSymbol {
+                pushHUDModelToPiP(force: false)
             }
         }
     }
 
-    private func evaluateClosedBar(
-        _ bar: ClosedCandle,
+    private func launchEpochFencedScan(
+        symbol: String,
+        timeframe: Timeframe,
+        bar: ClosedCandle,
         instrument: InstrumentInfo,
         tickSource: TickSource,
-        aggregator: CandleAggregator
-    ) async {
-        let candles = await aggregator.closedCandles(for: bar.timeframe)
-        guard candles.count >= 25 else { return }
+        capturedEpoch: UInt64
+    ) {
+        activeScanTask?.cancel()
+        activeScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runEpochFencedScan(
+                symbol: symbol,
+                timeframe: timeframe,
+                bar: bar,
+                instrument: instrument,
+                tickSource: tickSource,
+                capturedEpoch: capturedEpoch
+            )
+        }
+    }
 
-        let regime = RegimeClassifier.classify(
-            candles: candles,
-            timeframe: bar.timeframe,
-            marketKind: instrument.marketKind
+    private func runEpochFencedScan(
+        symbol: String,
+        timeframe: Timeframe,
+        bar: ClosedCandle,
+        instrument: InstrumentInfo,
+        tickSource: TickSource,
+        capturedEpoch: UInt64
+    ) async {
+        let scanStartMono = ServerClockSync.monotonicNowSeconds()
+        let serverNow = (await clockSync.currentServerTime()) ?? (bar.openTime + Double(timeframe.rawValue))
+
+        // 1. Check existing anti-repaint lock for ActiveLockScope BEFORE scanning
+        let activeExpiryMode = resolveExpiryMode(for: symbol, timeframe: timeframe)
+        let requestedHorizon = resolveRequestedExpiry(for: symbol, timeframe: timeframe)
+        let scope = ActiveLockScope(
+            symbol: symbol,
+            timeframe: timeframe,
+            expiryMode: activeExpiryMode,
+            durationSec: requestedHorizon.rawValue,
+            sessionEpoch: capturedEpoch
+        )
+        if let existingLock = await armingFSM.activeLock(for: scope, serverNow: serverNow) {
+            guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
+            self.lockedSignal = existingLock
+            self.armingState = .lockedSignal(existingLock)
+            pushHUDModelToPiP(force: false)
+            return
+        }
+
+        // 2. Gather primary bars & synthesize standard HTFs (2m/3m/5m/10m/30m) independent of enabledTimeframes
+        let primaryKey = InstrumentKey(symbol: symbol, timeframe: timeframe, marketKind: instrument.marketKind)
+        var candles = await liveMarketBuffer.closedCandles(for: primaryKey)
+        if candles.count < 35, let hydrated = try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: timeframe, limit: 500) {
+            await liveMarketBuffer.seedHistory(key: primaryKey, bars: hydrated, epoch: nil)
+            candles = await liveMarketBuffer.closedCandles(for: primaryKey)
+        }
+
+        guard candles.count >= 35 else {
+            guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
+            self.armingState = await armingFSM.setLoadingHistory(loaded: candles.count, target: historyTargetBars)
+            pushHUDModelToPiP(force: true)
+            return
+        }
+
+        let m1Key = InstrumentKey(symbol: symbol, timeframe: .m1, marketKind: instrument.marketKind)
+        let m1Bars = await liveMarketBuffer.closedCandles(for: m1Key)
+        let hydrated5m = (try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: .m5, limit: 300)) ?? []
+        let hydrated30m = (try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: .m30, limit: 300)) ?? []
+        let htfBundle = htfSynthesizer.synthesizeStandardHTFs(
+            symbol: symbol,
+            m1Bars: m1Bars.isEmpty && timeframe == .m1 ? candles : m1Bars,
+            hydratedByTimeframe: [.m5: hydrated5m, .m30: hydrated30m],
+            serverNow: serverNow,
+            sessionEpoch: capturedEpoch
+        )
+        let recentTicks = await liveMarketBuffer.recentTicks(for: symbol, withinMonotonicSec: 60.0)
+
+        // 3. Feed latency / jitter / tick density floors across all timeframes
+        let nowMono = ServerClockSync.monotonicNowSeconds()
+        let feedLatMs = await clockSync.tickLatencyMs()
+        let cv15 = await clockSync.tickJitterCV(for: symbol, windowSec: 15.0, nowMonotonicSec: nowMono)
+        let cv30 = await clockSync.tickJitterCV(for: symbol, windowSec: 30.0, nowMonotonicSec: nowMono)
+        let cnt5 = await clockSync.tickCount(for: symbol, windowSec: 5.0, nowMonotonicSec: nowMono)
+        let cnt15 = await clockSync.tickCount(for: symbol, windowSec: 15.0, nowMonotonicSec: nowMono)
+        let cnt30 = await clockSync.tickCount(for: symbol, windowSec: 30.0, nowMonotonicSec: nowMono)
+        let dispatchMs = (nowMono - scanStartMono) * 1000.0
+        let feedGate = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: timeframe,
+            feedLatencyMs: feedLatMs,
+            dispatchLatencyMs: dispatchMs,
+            tickJitterCV15s: cv15,
+            tickJitterCV30s: cv30,
+            tickCount5s: cnt5,
+            tickCount15s: cnt15,
+            tickCount30s: cnt30
+        )
+        if !feedGate.passed {
+            guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
+            self.armingState = await armingFSM.setNoSignalFound(.latencyOrJitterExceeded(feedGate.reason ?? "Latency exceeded"))
+            pushHUDModelToPiP(force: true)
+            return
+        }
+
+        // 4. Market-Specific Shields (Live News-Shock + Macro News + Anomaly vs. OTC Toxic + Crowd-Trap)
+        let atr14 = VectorIndicators.wilderATR(candles: candles, period: 14).last ?? 0.0005
+        let atr1m = m1Bars.count >= 15 ? VectorIndicators.wilderATR(candles: m1Bars, period: 14).last : nil
+        let liveNewsShockVeto = await newsShockTracker.evaluateBar(
+            symbol: symbol,
+            marketKind: instrument.marketKind,
+            timeframe: timeframe,
+            bar: bar,
+            atr14: atr14,
+            atr1m: atr1m,
+            serverNow: serverNow
         )
 
-        let atr14 = VectorIndicators.wilderATR(candles: candles, period: 14).last ?? 0.0005
-        let jitterCV = await aggregator.tickJitterCV()
-        let recentPayouts = (try? await marketDataStore.fetchRecentPayoutCaptures(
-            symbol: bar.symbol,
-            since: bar.openTime - 600.0
-        )) ?? []
-
-        let toxicReading: ToxicRadarReading?
-        let crowdTrapReading: CrowdTrapReading?
-        let proposal: TechnicalSetupProposal?
+        var toxicReading: ToxicRadarReading?
+        var crowdTrapReading: CrowdTrapReading?
 
         if instrument.marketKind == .otc {
+            let jitterCV = (await clockSync.tickJitterCV(for: symbol, windowSec: nil, nowMonotonicSec: nowMono)) ?? 0.25
+            let recentPayouts = (try? await marketDataStore.fetchRecentPayoutCaptures(
+                symbol: symbol,
+                since: serverNow - 600.0
+            )) ?? []
+            let regimeForRadar = RegimeClassifier.classify(candles: candles, timeframe: timeframe, marketKind: .otc)
             let toxic = OTCToxicPairRadar.evaluate(
-                symbol: bar.symbol,
+                symbol: symbol,
                 candles: candles,
-                chop14: regime.chop14,
+                chop14: regimeForRadar.chop14,
                 tickJitterCV: jitterCV,
                 currentTurboPayoutPct: instrument.turboPayoutPct,
-                recentPayoutCapturesLast10m: recentPayouts
+                recentPayoutCapturesLast10m: recentPayouts,
+                minPayoutRatio: minPayoutRatio
             )
             let crowd = OTCCrowdTrapShield.evaluate(
-                symbol: bar.symbol,
+                symbol: symbol,
                 payoutDecimal: instrument.turboPayoutPct / 100.0,
-                crowdCallRatio: crowdCallRatioBySymbol[bar.symbol],
+                crowdCallRatio: crowdCallRatioBySymbol[symbol],
                 currentPrice: bar.close,
                 atr14: atr14,
                 l5rRate: toxic.l5rRate
             )
             toxicReading = toxic
             crowdTrapReading = crowd
-            let htf = await aggregator.closedCandles(for: .m30)
-            proposal = OTCStrategyEngine.evaluate(
-                candles: candles,
-                timeframe: bar.timeframe,
-                regime: regime,
-                toxicReading: toxic,
-                crowdTrapReading: crowd,
-                higherTimeframeCandles: htf,
-                expiryCalculator: expiryCalculator
-            )
-        } else {
-            toxicReading = nil
-            crowdTrapReading = nil
 
-            // Live-only pre-gates: ForexFactory macro news blackout & Deriv reference anomaly veto
+            if toxic.score >= OTCToxicPairRadar.toxicAutoSkipThreshold {
+                guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
+                updateDiagnostics(symbol: symbol, instrument: instrument, tickSource: tickSource, bar: bar, regime: regimeForRadar, toxic: toxic, crowd: crowd, candidate: nil)
+                self.armingState = await armingFSM.setBlocked(.toxicMarket(score: toxic.score))
+                pushHUDModelToPiP(force: true)
+                return
+            }
+        } else {
             let newsBlock = await externalFeeds.activeHighImpactBlackout(
-                for: bar.symbol,
+                for: symbol,
                 marketKind: .live,
-                at: bar.openTime + Double(bar.timeframe.rawValue)
+                at: serverNow
             )
             self.activeNewsBlackout = newsBlock
             let passesAnomaly = await externalFeeds.passesLiveReferenceAnomalyCheck(
-                symbol: bar.symbol,
+                symbol: symbol,
                 quotexPrice: bar.close,
-                atr1m: atr14
+                atr1m: atr1m ?? atr14
             )
-            if newsBlock == nil && passesAnomaly {
-                let htf30m = await aggregator.closedCandles(for: .m30)
-                proposal = LiveStrategyEngine.evaluate(
-                    candles: candles,
-                    timeframe: bar.timeframe,
-                    regime: regime,
-                    higherTimeframeCandles30m: htf30m,
-                    expiryCalculator: expiryCalculator
-                )
-            } else {
-                proposal = nil
+            if newsBlock != nil || !passesAnomaly {
+                guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
+                let reason = newsBlock != nil ? "Macro News Blackout" : "Live Reference Anomaly Veto"
+                self.armingState = await armingFSM.setNoSignalFound(.hardVeto(reason))
+                pushHUDModelToPiP(force: true)
+                return
             }
         }
 
-        // Update live telemetry diagnostics even if no setup triggered
-        let existingDiag = diagnosticsBySymbol[bar.symbol]
-        var candidateResult: SignalCandidate?
+        // 5. Orthogonal 5-Family Confluence Evaluation (N_eff >= 3, zero vetoes)
+        let eval = OrthogonalConfluenceEngine.evaluate(
+            symbol: symbol,
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: instrument.marketKind,
+            htfCandlesByTimeframe: htfBundle.barsByTimeframe,
+            recentTicks: recentTicks,
+            requestedExpiry: requestedHorizon,
+            serverNow: serverNow,
+            liveNewsShockVeto: liveNewsShockVeto,
+            crowdTrapReading: crowdTrapReading
+        )
 
-        if let prop = proposal {
-            let serverNow = (await clockSync.currentServerTime()) ?? (bar.openTime + Double(bar.timeframe.rawValue))
-            let validation = expiryCalculator.evaluate(
-                requestedHorizon: prop.desiredExpiry,
-                verifiedSlots: activeConfig.verifiedExpirySlots,
-                serverNow: serverNow,
-                expiryMode: .time,
-                passiveUIExpiryEpoch: passiveUIExpiryBySymbol[bar.symbol],
-                marketKind: instrument.marketKind
+        // Post-await epoch & active-symbol commit barrier
+        guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else {
+            return
+        }
+        self.lastConfluenceEvaluation = eval
+        updateDiagnostics(
+            symbol: symbol,
+            instrument: instrument,
+            tickSource: tickSource,
+            bar: bar,
+            regime: eval.featureSnapshot.regime,
+            toxic: toxicReading,
+            crowd: crowdTrapReading,
+            candidate: nil
+        )
+
+        guard let direction = eval.direction,
+              let strategyID = eval.primaryStrategyID,
+              let tier = eval.tier
+        else {
+            let reason = eval.noSignalReason ?? .insufficientConfluence(aligned: eval.effectiveConfirmations, required: 3)
+            self.armingState = await armingFSM.setNoSignalFound(reason)
+            pushHUDModelToPiP(force: true)
+            return
+        }
+
+        // 6. Expiry Validation (unified 32s rollover, payout floor, Live 1h rollover blackout)
+        let desiredExpiry = timeframe.isUltraShortManualOnly ? (timeframe == .s5 ? .s5 : .s30) : eval.desiredExpiry
+        let payoutForDesired = instrument.payoutDecimal(for: desiredExpiry)
+        let validation = expiryCalculator.evaluate(
+            requestedHorizon: desiredExpiry,
+            verifiedSlots: activeConfig.verifiedExpirySlots,
+            serverNow: serverNow,
+            expiryMode: activeExpiryMode,
+            passiveUIExpiryEpoch: passiveUIExpiryBySymbol[symbol],
+            marketKind: instrument.marketKind,
+            entryMode: .nextCandle,
+            payoutRatio: payoutForDesired,
+            minPayoutRatio: minPayoutRatio
+        )
+        self.activeExpiryValidation = validation
+
+        if !validation.passesPayoutFloor {
+            self.armingState = await armingFSM.setBlocked(
+                .payoutTooLow(actualPct: payoutForDesired * 100.0, minPct: minPayoutRatio * 100.0)
             )
-            self.activeExpiryValidation = validation
+            pushHUDModelToPiP(force: true)
+            return
+        }
+        if validation.isCutoffBlocked {
+            self.armingState = await armingFSM.setBlocked(.cutoffBlocked("Rollover / Cutoff Blocked"))
+            pushHUDModelToPiP(force: true)
+            return
+        }
 
-            let effectiveHorizon = validation.effectiveHorizon
-            let payoutDecimal = instrument.payoutDecimal(for: effectiveHorizon)
-            let minPayout = (instrument.marketKind == .otc) ? 0.82 : 0.80
+        // 7. Calibration, Unified EV >= 0.025 Gate & Demo Warmup vs Real Strict Gating
+        let effectiveHorizon = validation.effectiveHorizon
+        let payoutDecimal = instrument.payoutDecimal(for: effectiveHorizon)
+        let bucket = StrategyBucketKey(
+            symbol: symbol,
+            marketKind: instrument.marketKind,
+            signalTimeframe: timeframe,
+            expiryHorizon: effectiveHorizon,
+            strategyID: strategyID,
+            entryMode: .nextCandle
+        )
+        let pooledStats = try? await shadowSignalStore.pooledCalibrationStats(for: bucket.pooledKey)
+        let sampleCount = pooledStats?.totalNonTie ?? 0
+        let wins = pooledStats?.wins ?? 0
+        let pCal = StatisticalCalibration.betaSmoothedWilsonLCL(wins: wins, nonTieTotal: sampleCount)
+        let ev = (pCal * (1.0 + payoutDecimal)) - 1.0
 
-            let bucket = StrategyBucketKey(
-                symbol: bar.symbol,
-                marketKind: instrument.marketKind,
-                signalTimeframe: bar.timeframe,
-                expiryHorizon: effectiveHorizon,
-                strategyID: prop.strategyID,
-                entryMode: .nextCandle
-            )
+        let promotionStatus = pooledStats?.promotionStatus ?? .shadowOnly
+        let isQuarantined = (pooledStats?.isCoolingDownQuarantine ?? false) || (pooledStats?.isAutoMuted ?? false)
 
-            let pooledStats = try? await shadowSignalStore.pooledCalibrationStats(for: bucket.pooledKey)
-            let cal = StatisticalCalibration.calibrate(
-                CalibrationInput(
-                    labOOSWinRate: nil,
-                    labOOSTrades: 0,
-                    forwardWins: pooledStats?.wins ?? 0,
-                    forwardNonTie: pooledStats?.totalNonTie ?? 0,
-                    payoutDecimal: payoutDecimal
+        let minEVRequired: Double
+        let recommendedStakeFraction: Double
+        var isRecoveryStep1 = false
+        var recoveryMult: Double? = nil
+
+        switch riskState {
+        case .cooldownLocked(let anchor), .dailyStopLocked(let anchor), .dailyProfitLocked(let anchor):
+            self.armingState = await armingFSM.setBlocked(.riskLocked(anchor.reason))
+            pushHUDModelToPiP(force: true)
+            return
+        case .cautionHalfSize(let frac, let minEV):
+            minEVRequired = minEV
+            recommendedStakeFraction = frac
+        case .recoveryStep1Active(let frac, let mult, let minEV, let recSymbol):
+            minEVRequired = minEV
+            recommendedStakeFraction = frac
+            if recSymbol == symbol && eval.effectiveConfirmations >= 4 {
+                isRecoveryStep1 = true
+                recoveryMult = mult
+            }
+        case .active(let frac):
+            minEVRequired = StatisticalCalibration.normalMinEV
+            recommendedStakeFraction = max(0.01, frac)
+        }
+
+        let isDemoWarmupUncalibrated = isDemoAccount && sampleCount < StatisticalCalibration.minCalibratedSampleCount
+        let passesEVGate = isDemoWarmupUncalibrated ? true : (sampleCount >= StatisticalCalibration.minCalibratedSampleCount && ev >= minEVRequired)
+        let passesRealPromotion = isDemoAccount ? true : (promotionStatus == .realEligible)
+        let isHealthOK = (healthState == .healthy)
+        let canLockExecutable = !isAccountSwitchPaused && isHealthOK && !isQuarantined && passesEVGate && passesRealPromotion
+
+        let toxicVal = toxicReading?.score ?? 0.0
+        let rank = StatisticalCalibration.rankScore(
+            expectedValue: ev,
+            toxicScore: toxicVal,
+            marketKind: instrument.marketKind,
+            regimeWeight: eval.featureSnapshot.regime.regimeWeight
+        )
+        let candidate = SignalCandidate(
+            bucket: bucket,
+            displayName: instrument.displayName,
+            tickSource: tickSource,
+            direction: direction,
+            entryMode: .nextCandle,
+            candleOpenTime: bar.openTime,
+            targetExpiryTime: validation.targetExpiryEpoch,
+            armReferencePrice: bar.close,
+            entryReferencePrice: bar.close,
+            payoutDecimal: payoutDecimal,
+            setupQualityScore: Double(eval.confluencePct),
+            calibratedWinProb: pCal,
+            expectedValue: ev,
+            toxicScore: toxicVal,
+            ouHalfLifeBars: eval.featureSnapshot.regime.ouHalfLifeBars,
+            rollingBucketWinRate: sampleCount > 0 ? Double(wins) / Double(sampleCount) : nil,
+            rollingBucketSampleCount: sampleCount,
+            regime: eval.featureSnapshot.regime,
+            rankScore: rank,
+            promotionStatus: promotionStatus,
+            isShadowOnly: !canLockExecutable
+        )
+
+        // Always record passing confluence setups to shadow_signals.sqlite for forward calibration
+        try? await shadowSignalStore.recordSignal(candidate)
+        updateDiagnostics(
+            symbol: symbol,
+            instrument: instrument,
+            tickSource: tickSource,
+            bar: bar,
+            regime: eval.featureSnapshot.regime,
+            toxic: toxicReading,
+            crowd: crowdTrapReading,
+            candidate: candidate
+        )
+
+        // Final commit barrier after all awaits
+        guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else {
+            return
+        }
+
+        guard canLockExecutable else {
+            if !isHealthOK, case .signalsDisabled(let reason) = healthState {
+                self.armingState = await armingFSM.setBlocked(.telemetryUnhealthy(reason))
+            } else if sampleCount < StatisticalCalibration.minCalibratedSampleCount {
+                self.armingState = await armingFSM.setNoSignalFound(
+                    .uncalibratedShadowOnly(samples: sampleCount, required: StatisticalCalibration.minCalibratedSampleCount)
                 )
-            )
-
-            let toxicVal = toxicReading?.score ?? 0.0
-            let rank = StatisticalCalibration.rankScore(
-                expectedValue: cal.expectedValue,
-                toxicScore: toxicVal,
-                marketKind: instrument.marketKind,
-                regimeWeight: regime.regimeWeight
-            )
-
-            let promotionStatus = pooledStats?.promotionStatus ?? .shadowOnly
-            let isQuarantined = (pooledStats?.isCoolingDownQuarantine ?? false) || (pooledStats?.isAutoMuted ?? false)
-
-            let canFireAlert: Bool = {
-                guard !isAccountSwitchPaused, healthState == .healthy, !validation.isCutoffLocked else { return false }
-                guard payoutDecimal >= minPayout, !isQuarantined else { return false }
-                switch riskState {
-                case .cooldownLocked, .dailyStopLocked, .dailyProfitLocked:
-                    return false
-                case .cautionHalfSize(_, let minEV):
-                    guard cal.expectedValue >= minEV else { return false }
-                case .active:
-                    guard cal.expectedValue >= SessionRiskGuard<DemoMode>.normalMinEV else { return false }
-                }
-                if isDemoAccount {
-                    return promotionStatus == .demoForwardTesting || promotionStatus == .realEligible
-                } else {
-                    return promotionStatus == .realEligible
-                }
-            }()
-
-            let rollingWR: Double? = {
-                guard let s = pooledStats, s.totalNonTie > 0 else { return nil }
-                return Double(s.wins) / Double(s.totalNonTie)
-            }()
-
-            let candidate = SignalCandidate(
-                bucket: bucket,
-                displayName: instrument.displayName,
-                tickSource: tickSource,
-                direction: prop.direction,
-                entryMode: .nextCandle,
-                candleOpenTime: bar.openTime,
-                targetExpiryTime: validation.targetExpiryEpoch,
-                armReferencePrice: bar.close,
-                entryReferencePrice: bar.close,
-                payoutDecimal: payoutDecimal,
-                setupQualityScore: prop.setupQualityScore,
-                calibratedWinProb: cal.calibratedWinProb,
-                expectedValue: cal.expectedValue,
-                toxicScore: toxicVal,
-                ouHalfLifeBars: regime.ouHalfLifeBars,
-                rollingBucketWinRate: rollingWR,
-                rollingBucketSampleCount: pooledStats?.totalNonTie ?? 0,
-                regime: regime,
-                rankScore: rank,
-                promotionStatus: promotionStatus,
-                isShadowOnly: !canFireAlert
-            )
-            candidateResult = candidate
-
-            // Always log technical setups passing Pin-Risk/Regime/OU/Crowd-Trap/Quality to shadow_signals.sqlite
-            try? await shadowSignalStore.recordSignal(candidate)
-
-            if canFireAlert {
-                let minEV: Double
-                if case .cautionHalfSize(_, let req) = riskState { minEV = req } else { minEV = 0.02 }
-                let logReturns = [bar.symbol: await aggregator.recentLogReturns(for: bar.timeframe)]
-                let winners = exposureGuard.filterAndSelectWinners(
-                    candidates: [candidate],
-                    scanMode: scanMode,
-                    activeOpenTrades: activeOpenTrades.map { ($0.symbol, $0.direction) },
-                    recentLogReturns: logReturns,
-                    signalTimeframe: bar.timeframe,
-                    minRequiredEV: minEV
-                )
-                if let winner = winners.first {
-                    let nextState = await armingFSM.confirmNextCandle(
-                        candidate: winner,
-                        currentPrice: bar.close,
-                        sigmaEWMA: regime.ewmaVolatility,
-                        nowServerEpoch: serverNow
-                    )
-                    self.armingState = nextState
-                    self.latestConfirmedOrArmedSignal = winner
-                    if case .confirmed(let confirmedSignal, _) = nextState {
-                        feedbackEngine.triggerConfirmed(signal: confirmedSignal)
-                    }
-                    pushHUDModelToPiP()
-                }
-            } else if !isDemoAccount {
-                // Graceful "No Edge Found" Real mode -> Discipline & Telemetry Mode
+            } else if ev < minEVRequired {
+                self.armingState = await armingFSM.setNoSignalFound(.belowEVFloor(ev: ev, required: minEVRequired))
+            } else if !passesRealPromotion {
                 await armingFSM.enterDisciplineMode(reason: "Real mode requires N>=200 + Holm-Bonferroni verified edge")
                 self.armingState = await armingFSM.currentState()
-                pushHUDModelToPiP()
+            } else {
+                self.armingState = await armingFSM.setNoSignalFound(.other("Shadow-only / quarantined"))
             }
+            pushHUDModelToPiP(force: true)
+            return
         }
 
-        diagnosticsBySymbol[bar.symbol] = PairLiveDiagnostics(
-            symbol: bar.symbol,
+        // 8. Exposure Correlation Check
+        let logReturns = [symbol: await recentLogReturns(for: symbol, timeframe: timeframe)]
+        let winners = exposureGuard.filterAndSelectWinners(
+            candidates: [candidate],
+            scanMode: scanMode,
+            activeOpenTrades: activeOpenTrades.map { ($0.symbol, $0.direction) },
+            recentLogReturns: logReturns,
+            signalTimeframe: timeframe,
+            minRequiredEV: isDemoWarmupUncalibrated ? -1.0 : minEVRequired
+        )
+        guard let winner = winners.first else {
+            self.armingState = await armingFSM.setNoSignalFound(.other("Exposure / Correlation Guard blocked"))
+            pushHUDModelToPiP(force: true)
+            return
+        }
+
+        // 9. Lock Immutable Anti-Repaint Signal (Int64 anchorEpochSec + ActiveLockScope)
+        let effMode = validation.effectiveExpiryMode
+        let durationSec = effectiveHorizon.rawValue
+        let targetExpiry = validation.targetExpiryEpoch
+        let tradeStart = (effMode == .time) ? (targetExpiry - Double(durationSec)) : serverNow
+        let anchorSec = Int64((effMode == .time ? targetExpiry : serverNow).rounded())
+
+        let sigKey = SignalKey(
+            symbol: symbol,
+            marketKind: instrument.marketKind,
+            timeframe: timeframe,
+            expiryMode: effMode,
+            durationSec: durationSec,
+            anchorEpochSec: anchorSec,
+            sessionEpoch: capturedEpoch
+        )
+        let locked = LockedSignal(
+            id: winner.id,
+            key: sigKey,
+            symbol: symbol,
             displayName: instrument.displayName,
             marketKind: instrument.marketKind,
-            lastPrice: existingDiag?.lastPrice ?? bar.close,
-            standardPayoutPct: instrument.standardPayoutPct,
-            turboPayoutPct: instrument.turboPayoutPct,
+            timeframe: timeframe,
+            direction: direction,
+            strategyID: strategyID,
+            entryMode: .nextCandle,
+            expiryMode: effMode,
+            expiryHorizon: effectiveHorizon,
+            durationSec: durationSec,
+            lockedAtEpochSec: serverNow,
+            tradeStartEpochSec: tradeStart,
+            targetExpiryEpochSec: targetExpiry,
+            referencePrice: bar.close,
+            atr14: eval.featureSnapshot.atr14,
+            payoutDecimal: payoutDecimal,
+            tier: tier,
+            confluencePct: eval.confluencePct,
+            effectiveConfirmations: eval.effectiveConfirmations,
+            strongConfirmations: eval.strongConfirmations,
+            confirmations: eval.alignedItems,
+            estimatedWinRate: pCal,
+            expectedValue: ev,
+            sampleCount: sampleCount,
+            isDemoWarmupUncalibrated: isDemoWarmupUncalibrated,
+            isRecoveryStep1: isRecoveryStep1,
+            recommendedStakeFraction: recommendedStakeFraction,
+            recoveryMultiplier: recoveryMult,
+            regime: eval.featureSnapshot.regime.regime,
+            safeMargin: .optimal,
             tickSource: tickSource,
-            recentCloses: existingDiag?.recentCloses ?? [bar.close],
-            regime: regime,
-            toxicReading: toxicReading,
-            crowdTrapReading: crowdTrapReading,
-            latestCandidate: candidateResult ?? existingDiag?.latestCandidate,
-            barsCollectedM1: existingDiag?.barsCollectedM1 ?? candles.count,
-            barsCollectedM5: existingDiag?.barsCollectedM5 ?? 0,
-            updatedAt: bar.openTime
+            promotionStatus: promotionStatus,
+            isShadowOnly: false,
+            rolledToNextCandle: validation.rolledToNextCandle,
+            rationale: eval.alignedItems.map(\.label).joined(separator: " • "),
+            legacyCandidate: winner
         )
-    }
 
-    private func evaluateIntrabarIfApplicable(
-        symbol: String,
-        instrument: InstrumentInfo,
-        tick: TickEvent,
-        aggregator: CandleAggregator
-    ) async {
-        let pairCfg = selectedPairs.first(where: { $0.symbol == symbol })
-        let enabledTFs = pairCfg?.enabledTimeframes ?? SelectedPairConfig.defaultEnabledTimeframes
+        let nextState = await armingFSM.lockSignal(locked, serverNow: serverNow)
+        guard capturedEpoch == self.sessionEpoch, !Task.isCancelled, symbol == self.activeChartSymbol else { return }
 
-        for tf in enabledTFs where EntryMode.currentCandle.isAllowed(for: tf) {
-            let mode = pairCfg?.entryMode(for: tf, intrabarMasterEnabled: activeConfig.enableExperimentalCurrentCandle) ?? .nextCandle
-            guard mode == .currentCandle else { continue }
-            guard let forming = await aggregator.formingCandle(for: tf) else { continue }
-
-            var series = await aggregator.closedCandles(for: tf)
-            guard series.count >= 25 else { continue }
-            let livePreview = forming.asPreviewClosedCandle(
-                payoutPct: instrument.turboPayoutPct,
-                payoutSource: .liveCaptured
-            )
-            series.append(livePreview)
-
-            let regime = RegimeClassifier.classify(candles: series, timeframe: tf, marketKind: instrument.marketKind)
-            let proposal: TechnicalSetupProposal?
-            if instrument.marketKind == .otc {
-                let toxic = OTCToxicPairRadar.evaluate(
-                    symbol: symbol,
-                    candles: series,
-                    chop14: regime.chop14,
-                    tickJitterCV: await aggregator.tickJitterCV(),
-                    currentTurboPayoutPct: instrument.turboPayoutPct,
-                    recentPayoutCapturesLast10m: []
-                )
-                let atr14 = VectorIndicators.wilderATR(candles: series, period: 14).last ?? 0.0005
-                let crowd = OTCCrowdTrapShield.evaluate(
-                    symbol: symbol,
-                    payoutDecimal: instrument.turboPayoutPct / 100.0,
-                    crowdCallRatio: crowdCallRatioBySymbol[symbol],
-                    currentPrice: tick.price,
-                    atr14: atr14,
-                    l5rRate: toxic.l5rRate
-                )
-                proposal = OTCStrategyEngine.evaluate(
-                    candles: series,
-                    timeframe: tf,
-                    regime: regime,
-                    toxicReading: toxic,
-                    crowdTrapReading: crowd
-                )
-            } else {
-                proposal = LiveStrategyEngine.evaluate(candles: series, timeframe: tf, regime: regime)
+        if case .lockedSignal(let committed) = nextState {
+            self.lockedSignal = committed
+            self.latestConfirmedOrArmedSignal = committed.legacyCandidate
+            self.armingState = nextState
+            if committed.id == locked.id {
+                feedbackEngine.triggerConfirmed(signal: winner)
             }
-
-            let validation = expiryCalculator.evaluate(
-                requestedHorizon: proposal?.desiredExpiry ?? .s300,
-                verifiedSlots: activeConfig.verifiedExpirySlots,
-                serverNow: tick.serverTimestamp,
-                expiryMode: .time,
-                passiveUIExpiryEpoch: passiveUIExpiryBySymbol[symbol],
-                marketKind: instrument.marketKind
-            )
-
-            let confirmedProposal = await intrabarEvaluator.evaluateTick(
-                symbol: symbol,
-                timeframe: tf,
-                candleOpenTime: forming.openTime,
-                nowServerEpoch: tick.serverTimestamp,
-                monotonicSec: tick.monotonicArrivalSec,
-                isCutoffLocked: validation.isCutoffLocked,
-                isThermalPaused: !thermalMonitor.policy.allowCurrentCandle,
-                proposal: proposal
-            )
-
-            if let confirmedProposal {
-                let bucket = StrategyBucketKey(
-                    symbol: symbol,
-                    marketKind: instrument.marketKind,
-                    signalTimeframe: tf,
-                    expiryHorizon: validation.effectiveHorizon,
-                    strategyID: confirmedProposal.strategyID,
-                    entryMode: .currentCandle
-                )
-                let payoutDecimal = instrument.payoutDecimal(for: validation.effectiveHorizon)
-                let stats = try? await shadowSignalStore.pooledCalibrationStats(for: bucket.pooledKey)
-                let cal = StatisticalCalibration.calibrate(
-                    CalibrationInput(
-                        labOOSWinRate: nil,
-                        labOOSTrades: 0,
-                        forwardWins: stats?.wins ?? 0,
-                        forwardNonTie: stats?.totalNonTie ?? 0,
-                        payoutDecimal: payoutDecimal
-                    )
-                )
-                let cand = SignalCandidate(
-                    bucket: bucket,
-                    displayName: instrument.displayName,
-                    tickSource: tick.source,
-                    direction: confirmedProposal.direction,
-                    entryMode: .currentCandle,
-                    candleOpenTime: forming.openTime,
-                    targetExpiryTime: validation.targetExpiryEpoch,
-                    armReferencePrice: nil,
-                    entryReferencePrice: tick.price,
-                    payoutDecimal: payoutDecimal,
-                    setupQualityScore: confirmedProposal.setupQualityScore,
-                    calibratedWinProb: cal.calibratedWinProb,
-                    expectedValue: cal.expectedValue,
-                    toxicScore: diagnosticsBySymbol[symbol]?.toxicReading?.score ?? 0.0,
-                    ouHalfLifeBars: regime.ouHalfLifeBars,
-                    rollingBucketWinRate: (stats?.totalNonTie ?? 0) > 0 ? Double(stats!.wins) / Double(stats!.totalNonTie) : nil,
-                    rollingBucketSampleCount: stats?.totalNonTie ?? 0,
-                    regime: regime,
-                    rankScore: StatisticalCalibration.rankScore(
-                        expectedValue: cal.expectedValue,
-                        toxicScore: diagnosticsBySymbol[symbol]?.toxicReading?.score ?? 0.0,
-                        marketKind: instrument.marketKind,
-                        regimeWeight: regime.regimeWeight
-                    ),
-                    promotionStatus: stats?.promotionStatus ?? .shadowOnly,
-                    isShadowOnly: true
-                )
-                try? await shadowSignalStore.recordSignal(cand)
-            }
+            pushHUDModelToPiP(force: true)
         }
     }
 
     // MARK: - Helpers & Housekeeping
 
+    private func updateDiagnostics(
+        symbol: String,
+        instrument: InstrumentInfo,
+        tickSource: TickSource,
+        bar: ClosedCandle,
+        regime: RegimeSnapshot,
+        toxic: ToxicRadarReading?,
+        crowd: CrowdTrapReading?,
+        candidate: SignalCandidate?
+    ) {
+        let existing = diagnosticsBySymbol[symbol]
+        diagnosticsBySymbol[symbol] = PairLiveDiagnostics(
+            symbol: symbol,
+            displayName: instrument.displayName,
+            marketKind: instrument.marketKind,
+            lastPrice: existing?.lastPrice ?? bar.close,
+            standardPayoutPct: instrument.standardPayoutPct,
+            turboPayoutPct: instrument.turboPayoutPct,
+            tickSource: tickSource,
+            recentCloses: existing?.recentCloses ?? [bar.close],
+            regime: regime,
+            toxicReading: toxic ?? existing?.toxicReading,
+            crowdTrapReading: crowd ?? existing?.crowdTrapReading,
+            latestCandidate: candidate ?? existing?.latestCandidate,
+            barsCollectedM1: existing?.barsCollectedM1 ?? 0,
+            barsCollectedM5: existing?.barsCollectedM5 ?? 0,
+            updatedAt: bar.openTime
+        )
+    }
+
+    private func resolveActiveScanTimeframe(for symbol: String) -> Timeframe {
+        if case .manual(let tf) = scanTimeframeSelection {
+            return tf
+        }
+        if let pair = selectedPairs.first(where: { $0.symbol == symbol }),
+           let lowest = pair.enabledTimeframes.sorted().first(where: { !$0.isUltraShortManualOnly })
+        {
+            return lowest
+        }
+        return .m1
+    }
+
+    private func resolveExpiryMode(for symbol: String, timeframe: Timeframe) -> ExpiryMode {
+        if timeframe.isUltraShortManualOnly { return .timer }
+        return passiveUIExpiryModeBySymbol[symbol] ?? .time
+    }
+
+    private func resolveRequestedExpiry(for symbol: String, timeframe: Timeframe) -> ExpiryHorizon {
+        if timeframe == .s5 { return .s5 }
+        if timeframe == .s30 { return .s30 }
+        if let dur = passiveUIDurationBySymbol[symbol], let h = ExpiryHorizon(rawValue: dur) {
+            return h
+        }
+        return ExpiryHorizon(rawValue: timeframe.rawValue) ?? .s60
+    }
+
+    private func recentLogReturns(for symbol: String, timeframe: Timeframe) async -> ContiguousArray<Double> {
+        if let agg = aggregators[symbol] {
+            let rets = await agg.recentLogReturns(for: timeframe)
+            if !rets.isEmpty { return rets }
+        }
+        let mk = instrumentsBySymbol[symbol]?.marketKind ?? .live
+        let bars = await liveMarketBuffer.closedCandles(for: InstrumentKey(symbol: symbol, timeframe: timeframe, marketKind: mk))
+        guard bars.count >= 2 else { return [] }
+        let start = max(1, bars.count - 60)
+        var out = ContiguousArray<Double>()
+        out.reserveCapacity(bars.count - start)
+        for i in start..<bars.count {
+            let p0 = bars[i - 1].close
+            let p1 = bars[i].close
+            if p0 > 0 && p1 > 0 {
+                let r = log(p1 / p0)
+                if r.isFinite { out.append(r) }
+            }
+        }
+        return out
+    }
+
+    private func pushHistoryProgressToBridge(for symbol: String) async {
+        let mk = instrumentsBySymbol[symbol]?.marketKind ?? (symbol.lowercased().contains("_otc") ? .otc : .live)
+        let key = InstrumentKey(symbol: symbol, timeframe: .m1, marketKind: mk)
+        let count = await liveMarketBuffer.candleCount(for: key)
+        let oldest = await liveMarketBuffer.oldestCandleTimestamp(for: key)
+        bridgeController.notifyHistoryProgress(count: count, oldestTs: oldest)
+    }
+
+    private func refreshRadarSnapshot() async {
+        var inputs: [LiveScoredPairInput] = []
+        for sym in activeScannedSymbols() {
+            guard let inst = instrumentsBySymbol[sym] else { continue }
+            let key = InstrumentKey(symbol: sym, timeframe: .m1, marketKind: inst.marketKind)
+            let bars = await liveMarketBuffer.closedCandles(for: key)
+            guard bars.count >= 30 else { continue }
+            let diag = diagnosticsBySymbol[sym]
+            let regime = diag?.regime ?? RegimeClassifier.classify(candles: bars, timeframe: .m1, marketKind: inst.marketKind)
+            let quant = QuantMathEngine.evaluateSnapshot(candles: bars, timeframe: .m1)
+            inputs.append(
+                LiveScoredPairInput(
+                    instrument: inst,
+                    barsLoaded: bars.count,
+                    tickSource: diag?.tickSource ?? .sniffer,
+                    regime: regime,
+                    quant: quant,
+                    toxicScore: diag?.toxicReading?.score ?? 0.0,
+                    walkForwardSampleCount: diag?.latestCandidate?.rollingBucketSampleCount ?? 0,
+                    walkForwardWinRate: diag?.latestCandidate?.rollingBucketWinRate,
+                    confluence: sym == activeChartSymbol ? lastConfluenceEvaluation : nil,
+                    candidate: diag?.latestCandidate
+                )
+            )
+        }
+        self.radarEntries = await multiPairRadar.buildRadarEntries(
+            liveScoredInputs: inputs,
+            allInstruments: Array(instrumentsBySymbol.values),
+            minPayoutRatio: minPayoutRatio
+        )
+    }
+
     private func handleAccountModeUpdate(isDemo: Bool) {
         guard isDemo != isDemoAccount else { return }
-        // Atomic Demo <-> Real switch protocol: pause alerts for 2s & swap active RiskGuard
         isAccountSwitchPaused = true
         isDemoAccount = isDemo
+        advanceSessionEpoch(for: activeChartSymbol)
         Task {
             await refreshRiskState()
-            pushHUDModelToPiP()
+            pushHUDModelToPiP(force: true)
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             self.isAccountSwitchPaused = false
         }
@@ -977,7 +1488,7 @@ public final class SignalOrchestrator {
         default:
             feedbackEngine.isMutedByRiskLockout = false
         }
-        pushHUDModelToPiP()
+        pushHUDModelToPiP(force: true)
     }
 
     private func activeScannedSymbols() -> [String] {
@@ -1004,25 +1515,37 @@ public final class SignalOrchestrator {
     private func rebuildActiveAggregators() async {
         let activeSet = Set(activeScannedSymbols())
 
-        // Immediately stop & remove aggregators for deselected pairs (zero CPU/memory)
+        // Immediately stop & prune deselected pairs (zero memory leak)
         for existing in Array(aggregators.keys) where !activeSet.contains(existing) {
-            aggregators.removeValue(forKey: existing)
-            await intrabarEvaluator.reset(symbol: existing)
+            await pruneSymbolState(existing)
         }
 
         for symbol in activeSet {
             let tfs = selectedPairs.first(where: { $0.symbol == symbol })?.enabledTimeframes
                 ?? SelectedPairConfig.defaultEnabledTimeframes
+            let mk = instrumentsBySymbol[symbol]?.marketKind
+                ?? (symbol.lowercased().contains("_otc") ? .otc : .live)
             if let agg = aggregators[symbol] {
                 await agg.updateEnabledTimeframes(tfs)
             } else {
                 let agg = CandleAggregator(symbol: symbol, enabledTimeframes: tfs)
                 aggregators[symbol] = agg
-                for tf in tfs {
-                    if let hist = try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: tf, limit: 250),
+                var seedTFs = tfs
+                seedTFs.insert(.m1)
+                seedTFs.insert(.m5)
+                seedTFs.insert(.m30)
+                for tf in seedTFs {
+                    if let hist = try? await marketDataStore.fetchCandles(symbol: symbol, timeframe: tf, limit: 500),
                        !hist.isEmpty
                     {
-                        await agg.seedHistory(timeframe: tf, bars: hist)
+                        await liveMarketBuffer.seedHistory(
+                            key: InstrumentKey(symbol: symbol, timeframe: tf, marketKind: mk),
+                            bars: hist,
+                            epoch: nil
+                        )
+                        if tfs.contains(tf) {
+                            await agg.seedHistory(timeframe: tf, bars: hist)
+                        }
                     }
                 }
                 await historyPaginator.warmStartPairIfNeeded(
@@ -1033,7 +1556,6 @@ public final class SignalOrchestrator {
             }
         }
 
-        // Sync Deriv Public WS reference feeds for Live Watchlist symbols (never OTC)
         if scanMode == .watchlist && thermalMonitor.policy.state != .critical {
             let liveSymbols = activeSet.filter { !$0.lowercased().contains("_otc") }
             await externalFeeds.syncLiveReferenceSubscriptions(symbols: Array(liveSymbols))
@@ -1042,11 +1564,14 @@ public final class SignalOrchestrator {
         }
     }
 
-    private func startOneSecondHousekeepingTimer() {
-        lastCountdownTimer?.invalidate()
-        lastCountdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.onHousekeepingTick()
+    /// Cancellable 1-second housekeeping `Task` replacing legacy repeating `Timer`.
+    private func startHousekeepingLoop() {
+        housekeepingTask?.cancel()
+        housekeepingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                await self.onHousekeepingTick()
             }
         }
     }
@@ -1055,25 +1580,41 @@ public final class SignalOrchestrator {
         let nowMono = ServerClockSync.monotonicNowSeconds()
         let serverNow = (await clockSync.currentServerTime()) ?? Date().timeIntervalSince1970
 
-        // 1m candle countdown display
         let rem = 60.0 - serverNow.truncatingRemainder(dividingBy: 60.0)
         self.candleCountdownSeconds = max(0, min(60, Int(ceil(rem))))
 
-        // Expire confirmed execution windows
-        self.armingState = await armingFSM.expireWindowIfElapsed(nowServerEpoch: serverNow)
+        // Grade & expire any elapsed locked signals (including sleep/background catch-up)
+        let expiredLocks = await armingFSM.expireLocksIfElapsed(nowServerEpoch: serverNow)
+        if !expiredLocks.isEmpty {
+            for expired in expiredLocks {
+                await safeMarginTracker.clear(key: expired.key)
+                if let lastPrice = diagnosticsBySymbol[expired.symbol]?.lastPrice, lastPrice > 0 {
+                    try? await shadowSignalStore.gradeExpiredSignals(
+                        symbol: expired.symbol,
+                        expiryTime: expired.targetExpiryEpochSec,
+                        closePrice: lastPrice
+                    )
+                }
+            }
+            if let currentLocked = self.lockedSignal,
+               expiredLocks.contains(where: { $0.key == currentLocked.key })
+            {
+                self.lockedSignal = nil
+                self.latestConfirmedOrArmedSignal = nil
+            }
+            self.armingState = await armingFSM.currentState()
+        }
 
-        // Fail-closed 60s instruments/list timeout check
         self.healthState = await healthMonitor.evaluateTimeout(
             nowMonotonicSec: nowMono,
             isAuthenticated: isAuthenticated
         )
 
-        // Selected-pair 10s stall watchdog
         if !activeScannedSymbols().isEmpty && (nowMono - lastSelectedTickMonotonic) > 10.0 && bridgeController.isConnected {
             stallReconnecting = true
         }
 
-        pushHUDModelToPiP()
+        pushHUDModelToPiP(force: false)
     }
 
     public func currentHUDRenderModel() -> HUDRenderModel {
@@ -1087,6 +1628,19 @@ public final class SignalOrchestrator {
         }
 
         let activeDiag = diagnosticsBySymbol[activeChartSymbol]
+        let gatedArmingState: ArmingState = {
+            switch armingState {
+            case .lockedSignal(let sig) where sig.symbol != activeChartSymbol:
+                return .idle
+            case .confirmed(let sig, _) where sig.bucket.symbol != activeChartSymbol:
+                return .scanning
+            case .arming(let cand, _) where cand.bucket.symbol != activeChartSymbol:
+                return .scanning
+            default:
+                return armingState
+            }
+        }()
+
         return HUDRenderModel(
             accountIsDemo: isDemoAccount,
             connectionIsLive: bridgeController.isConnected && !stallReconnecting,
@@ -1095,33 +1649,32 @@ public final class SignalOrchestrator {
             scanningSummaryLabel: summaryLabel,
             activeSymbol: activeDisplay.isEmpty ? "—" : activeDisplay,
             activeTickSource: activeDiag?.tickSource ?? .sniffer,
-            armingState: armingState,
+            armingState: gatedArmingState,
             riskState: riskState,
             countdownSeconds: candleCountdownSeconds,
             expiryMismatchWarning: !(activeExpiryValidation?.isUIAligned ?? true)
         )
     }
 
-    private func pushHUDModelToPiP() {
+    private func pushHUDModelToPiP(force: Bool = false) {
+        let nowMono = ServerClockSync.monotonicNowSeconds()
+        if !force && (nowMono - lastHUDPushMonotonic) < Self.minHUDPushIntervalSec {
+            return
+        }
+        lastHUDPushMonotonic = nowMono
         recomputeLiveSignalReadout()
         pipCoordinator.updateModel(currentHUDRenderModel())
     }
 
-    /// Computes the unmistakable Split-Deck BUY ▲ / SELL ▼ / ARMING / WAIT / BLOCKED readout.
-    /// - Real accounts NEVER bypass `promotionStatus == .realEligible` (N>=200 + Holm-Bonferroni).
-    /// - Demo accounts with `showDemoLiveSignalPreview == true` surface immediate technical BUY/SELL
-    ///   signals while still honoring Toxic Radar, Pin-Risk, Crowd-Trap Shield (>70%), and RiskGuard locks.
+    /// Thin compatibility adapter backing `liveSignalReadout` strictly from the KairOS v2
+    /// anti-repaint locked FSM (Section 5b raw-tick EMA/RSI flipper permanently removed).
     public func recomputeLiveSignalReadout() {
-        // 1. Fail-closed health & news & anti-tilt lockout gates
         if case .signalsDisabled(let reason) = healthState {
             liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "BLOCKED",
+                action: .blocked, headline: "BLOCKED",
                 subtitle: "Telemetry offline: \(reason)",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
             )
             return
         }
@@ -1129,35 +1682,26 @@ public final class SignalOrchestrator {
         switch riskState {
         case .cooldownLocked(let anchor):
             liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "LOCKED",
-                subtitle: "Anti-Tilt 45m cooldown (\(anchor.reason.rawValue))",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                action: .blocked, headline: "LOCKED",
+                subtitle: "Cooldown active (\(anchor.reason.rawValue))",
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
             )
             return
         case .dailyStopLocked(let anchor):
             liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "DAILY STOP",
+                action: .blocked, headline: "DAILY STOP",
                 subtitle: "Daily stop active (\(anchor.reason.rawValue))",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
             )
             return
         case .dailyProfitLocked(let anchor):
             liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "PROFIT LOCK",
+                action: .blocked, headline: "PROFIT LOCK",
                 subtitle: "Daily profit protected (\(anchor.reason.rawValue))",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
             )
             return
         default:
@@ -1166,242 +1710,105 @@ public final class SignalOrchestrator {
 
         if let news = activeNewsBlackout {
             liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "NEWS BLOCK",
+                action: .blocked, headline: "NEWS BLOCK",
                 subtitle: "\(news.currency) high-impact: \(news.title)",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
             )
             return
         }
 
-        // 2. Confirmed / Arming verified v1.3 signals take top priority
+        // Active locked KairOS v2 signal (gated on activeChartSymbol)
+        if case .lockedSignal(let sig) = armingState, sig.symbol == activeChartSymbol {
+            let isCall = sig.direction == .call
+            let badge = sig.isDemoWarmupUncalibrated
+                ? "DEMO WARMUP (N=\(sig.sampleCount)/30 • Uncalibrated)"
+                : String(format: "%@ • EV %+.1f%% • %@", sig.tier.displayLabel, sig.expectedValue * 100.0, sig.safeMargin.badgeLabel)
+            liveSignalReadout = LiveSignalReadout(
+                action: isCall ? .buy : .sell,
+                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
+                subtitle: badge,
+                confidencePct: sig.confluencePct,
+                recommendedExpiry: sig.expiryHorizon.displayLabel,
+                isDemoPreview: sig.isDemoWarmupUncalibrated,
+                isVerifiedEdge: !sig.isDemoWarmupUncalibrated
+            )
+            return
+        }
+
         switch armingState {
-        case .confirmed(let sig, _):
+        case .confirmed(let sig, _) where sig.bucket.symbol == activeChartSymbol:
             let isCall = sig.direction == .call
             liveSignalReadout = LiveSignalReadout(
                 action: isCall ? .buy : .sell,
                 headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
-                subtitle: String(
-                    format: "Verified Edge • EV %+.1f%% • Enter at 00s (%@)",
-                    sig.expectedValue * 100.0,
-                    sig.bucket.expiryHorizon.displayLabel
-                ),
+                subtitle: String(format: "Verified Edge • EV %+.1f%% • %@", sig.expectedValue * 100.0, sig.bucket.expiryHorizon.displayLabel),
                 confidencePct: max(50, min(99, Int((sig.calibratedWinProb * 100.0).rounded()))),
                 recommendedExpiry: sig.bucket.expiryHorizon.displayLabel,
-                isDemoPreview: false,
-                isVerifiedEdge: true
+                isDemoPreview: false, isVerifiedEdge: true
             )
-            return
-
-        case .arming(let cand, _):
+        case .arming(let cand, _) where cand.bucket.symbol == activeChartSymbol:
             let isCall = cand.direction == .call
             liveSignalReadout = LiveSignalReadout(
                 action: isCall ? .armingBuy : .armingSell,
                 headline: isCall ? "READY: BUY ▲" : "READY: SELL ▼",
-                subtitle: "Arming for candle close • \(cand.bucket.expiryHorizon.displayLabel) expiry",
+                subtitle: "Arming • \(cand.bucket.expiryHorizon.displayLabel)",
                 confidencePct: max(45, min(95, Int(cand.setupQualityScore.rounded()))),
                 recommendedExpiry: cand.bucket.expiryHorizon.displayLabel,
-                isDemoPreview: false,
-                isVerifiedEdge: true
+                isDemoPreview: false, isVerifiedEdge: true
             )
-            return
-
+        case .blocked(let reason):
+            liveSignalReadout = LiveSignalReadout(
+                action: .blocked, headline: "BLOCKED",
+                subtitle: reason.displayLabel,
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
+        case .noSignalFound(let reason):
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait, headline: "NO SIGNAL FOUND",
+                subtitle: reason.displayLabel,
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
+        case .loadingHistory(let loaded, let target):
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait, headline: "LOADING",
+                subtitle: "History \(loaded)/\(target) bars",
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
+        case .autoScrolling(let attempt):
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait, headline: "SCROLLING",
+                subtitle: "Auto-loading chart history (burst \(attempt))",
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
+        case .manualScrollRequired(let loaded, let target):
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait, headline: "SCROLL CHART",
+                subtitle: "Drag chart left to load \(loaded)/\(target) bars",
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
+        case .disciplineTelemetryOnly(let reason):
+            liveSignalReadout = LiveSignalReadout(
+                action: .wait, headline: "DISCIPLINE",
+                subtitle: reason,
+                confidencePct: 0, recommendedExpiry: "—",
+                isDemoPreview: false, isVerifiedEdge: false
+            )
         default:
-            break
-        }
-
-        // 3. Active chart diagnostics
-        guard let diag = diagnosticsBySymbol[activeChartSymbol] else {
             liveSignalReadout = LiveSignalReadout(
-                action: .wait,
-                headline: "WAIT",
-                subtitle: bridgeController.isConnected
-                    ? "Listening to chart — tap or switch any pair"
-                    : "Connecting to Quotex live feed...",
-                confidencePct: 0,
-                recommendedExpiry: "1m",
-                isDemoPreview: false,
-                isVerifiedEdge: false
+                action: .wait, headline: "SCANNING",
+                subtitle: activeChartSymbol.isEmpty
+                    ? "Open any Quotex chart to start scanning"
+                    : "Evaluating 5-family orthogonal confluence on \(activeChartSymbol)",
+                confidencePct: 0, recommendedExpiry: resolveRequestedExpiry(for: activeChartSymbol, timeframe: resolveActiveScanTimeframe(for: activeChartSymbol)).displayLabel,
+                isDemoPreview: false, isVerifiedEdge: false
             )
-            return
         }
-
-        // Check hard OTC & Pin-Risk shields so user clearly sees WHY Kairos blocks bad markets
-        if let toxic = diag.toxicReading, toxic.score >= 65.0 {
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked,
-                headline: "SKIP (TOXIC)",
-                subtitle: "OTC Toxic Radar \(Int(toxic.score))/100 — switch to a cleaner pair",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        if let regime = diag.regime, regime.isPinRiskBlocked {
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait,
-                headline: "WAIT (FLAT)",
-                subtitle: "Pin-Risk Kill-Switch active — market too flat for binary expiry",
-                confidencePct: 0,
-                recommendedExpiry: "—",
-                isDemoPreview: false,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        // 4. Real-money accounts stay strictly in Discipline Mode until N>=200 + Holm-Bonferroni
-        if !isDemoAccount {
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait,
-                headline: "DISCIPLINE",
-                subtitle: "Real mode requires N≥200 + Holm-Bonferroni verified edge",
-                confidencePct: 0,
-                recommendedExpiry: "1m",
-                isDemoPreview: false,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        // 5. Demo Live Signal Preview (ON by default on Demo, toggleable in Settings)
-        guard showDemoLiveSignalPreview else {
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait,
-                headline: "SCANNING",
-                subtitle: "Shadow grading (\(diag.barsCollectedM1) m1 bars) • Enable Demo Preview in Settings",
-                confidencePct: 0,
-                recommendedExpiry: "1m",
-                isDemoPreview: false,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        // 5a. If full closed-bar v1.3 strategy candidate already triggered on this symbol, surface it
-        if let cand = diag.latestCandidate,
-           Date().timeIntervalSince1970 - cand.candleOpenTime <= Double(cand.bucket.signalTimeframe.rawValue * 2)
-        {
-            let isCall = cand.direction == .call
-            liveSignalReadout = LiveSignalReadout(
-                action: isCall ? .buy : .sell,
-                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
-                subtitle: "Demo Signal • Score \(Int(cand.setupQualityScore))/100 • Shadow N=\(cand.rollingBucketSampleCount)",
-                confidencePct: max(55, min(94, Int(cand.setupQualityScore.rounded()))),
-                recommendedExpiry: cand.bucket.expiryHorizon.displayLabel,
-                isDemoPreview: true,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        // 5b. Live tick-level EMA(5/12) + RSI(10) + OTC Crowd-Trap Shield preview during initial warmup
-        let prices = diag.recentCloses
-        guard prices.count >= 12 else {
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait,
-                headline: "WARMING UP",
-                subtitle: "Collecting live ticks (\(prices.count)/12) for \(diag.displayName)...",
-                confidencePct: 0,
-                recommendedExpiry: "1m",
-                isDemoPreview: true,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        let emaFast = VectorIndicators.ema(values: prices, period: 5)
-        let emaSlow = VectorIndicators.ema(values: prices, period: 12)
-        let rsiValues = VectorIndicators.rsi(closes: prices, period: 10)
-
-        guard let fast = emaFast.last,
-              let slow = emaSlow.last,
-              let rsi = rsiValues.last,
-              let prevPrice = prices.dropLast().last,
-              let lastPrice = prices.last
-        else {
-            return
-        }
-
-        let crowdCallRatio = crowdCallRatioBySymbol[diag.symbol]
-        let isOTC = (diag.marketKind == .otc)
-
-        let bullishMomentum = (fast > slow) && (rsi >= 53.0 && rsi <= 74.0) && (lastPrice >= prevPrice)
-        let bullishExhaustion = (rsi <= 27.0) && (lastPrice > prevPrice)
-        let bearishMomentum = (fast < slow) && (rsi >= 26.0 && rsi <= 47.0) && (lastPrice <= prevPrice)
-        let bearishExhaustion = (rsi >= 73.0) && (lastPrice < prevPrice)
-
-        if bullishMomentum || bullishExhaustion {
-            if isOTC, let callShare = crowdCallRatio, callShare > 0.70 {
-                liveSignalReadout = LiveSignalReadout(
-                    action: .wait,
-                    headline: "WAIT (CROWD)",
-                    subtitle: "OTC Crowd-Trap Shield blocked BUY (\(Int(callShare * 100))% retail in CALL)",
-                    confidencePct: 0,
-                    recommendedExpiry: "1m",
-                    isDemoPreview: true,
-                    isVerifiedEdge: false
-                )
-                return
-            }
-            let conf = bullishExhaustion ? 74 : min(82, max(60, Int((55.0 + (rsi - 50.0) * 1.1).rounded())))
-            liveSignalReadout = LiveSignalReadout(
-                action: .buy,
-                headline: "BUY ▲ (CALL)",
-                subtitle: bullishExhaustion
-                    ? String(format: "Demo Live Signal • Oversold Bounce (RSI %.0f)", rsi)
-                    : String(format: "Demo Live Signal • Bullish Flow (RSI %.0f • EMA5>12)", rsi),
-                confidencePct: conf,
-                recommendedExpiry: "1m",
-                isDemoPreview: true,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        if bearishMomentum || bearishExhaustion {
-            if isOTC, let callShare = crowdCallRatio, callShare < 0.30 {
-                liveSignalReadout = LiveSignalReadout(
-                    action: .wait,
-                    headline: "WAIT (CROWD)",
-                    subtitle: "OTC Crowd-Trap Shield blocked SELL (\(Int((1.0 - callShare) * 100))% retail in PUT)",
-                    confidencePct: 0,
-                    recommendedExpiry: "1m",
-                    isDemoPreview: true,
-                    isVerifiedEdge: false
-                )
-                return
-            }
-            let conf = bearishExhaustion ? 74 : min(82, max(60, Int((55.0 + (50.0 - rsi) * 1.1).rounded())))
-            liveSignalReadout = LiveSignalReadout(
-                action: .sell,
-                headline: "SELL ▼ (PUT)",
-                subtitle: bearishExhaustion
-                    ? String(format: "Demo Live Signal • Overbought Fade (RSI %.0f)", rsi)
-                    : String(format: "Demo Live Signal • Bearish Flow (RSI %.0f • EMA5<12)", rsi),
-                confidencePct: conf,
-                recommendedExpiry: "1m",
-                isDemoPreview: true,
-                isVerifiedEdge: false
-            )
-            return
-        }
-
-        liveSignalReadout = LiveSignalReadout(
-            action: .wait,
-            headline: "WAIT",
-            subtitle: String(format: "Neutral zone (RSI %.0f) • Waiting for clean setup", rsi),
-            confidencePct: 0,
-            recommendedExpiry: "1m",
-            isDemoPreview: true,
-            isVerifiedEdge: false
-        )
     }
 
     private static func prettyDisplayName(for symbol: String) -> String {

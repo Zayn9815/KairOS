@@ -58,7 +58,13 @@ public struct LedgerRiskView: View {
             case .active(let frac):
                 return ("ACTIVE", ArcticGlassTheme.mintCall, String(format: "≤ %.2f%% Kelly", frac * 100))
             case .cautionHalfSize(let frac, let minEV):
-                return ("CAUTION ½ SIZE", ArcticGlassTheme.arcticAmber, String(format: "≤ %.2f%% • EV≥%.0f%%", frac * 100, minEV * 100))
+                return ("CAUTION ½ SIZE", ArcticGlassTheme.arcticAmber, String(format: "≤ %.2f%% • EV≥%.1f%%", frac * 100, minEV * 100))
+            case .recoveryStep1Active(let frac, let mult, let minEV, let symbol):
+                return (
+                    "STEP-1 RECOVERY",
+                    ArcticGlassTheme.arcticAmber,
+                    String(format: "%@ • %.2fx (≤ %.2f%% • EV≥%.1f%%)", symbol.isEmpty ? "1-Step" : symbol, mult, frac * 100, minEV * 100)
+                )
             case .cooldownLocked(let anchor):
                 return ("COOLDOWN LOCKED", ArcticGlassTheme.crimsonPut, anchor.reason.rawValue)
             case .dailyStopLocked(let anchor):

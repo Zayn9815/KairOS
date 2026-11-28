@@ -1,11 +1,10 @@
-// Kairos — Passive Read-Only WebSocket Sniffer (WKContentWorld.page, .atDocumentStart)
+// Kairos v2 — Passive Read-Only WebSocket Sniffer (WKContentWorld.page, .atDocumentStart)
 //
 // STRICT NON-AUTO-TRADING FIREWALL:
+// - Constructor-only Proxy on window.WebSocket (never proxies the returned WebSocket instance).
 // - NEVER modifies, blocks, delays, or injects outbound WebSocket frames.
-// - NEVER mutates DOM elements, never clicks buttons, never edits stake or expiry inputs.
-// - Purely observes inbound WebSocket messages, connection lifecycle, and read-only
-//   DOM sentiment text (for Day-1 Protocol Spike check (g)) and mirrors telemetry to
-//   window.webkit.messageHandlers.qxTelemetry.
+// - Observes inbound WebSocket messages, connection lifecycle, and outbound Engine.IO "2" pings
+//   via single-wrap NativeWebSocket.prototype.send tap; routes all telemetry through qxTelemetry (v2 envelope).
 
 (function () {
   "use strict";
@@ -24,24 +23,22 @@
     return;
   }
 
-  const MAX_TEXT_PREVIEW_CHARS = 32768;
-  const MAX_BINARY_BYTES = 524288;
-  let nextSocketId = 1;
+  const MAX_TEXT_PREVIEW_CHARS = 524288; // 512 KB
+  const MAX_BINARY_BYTES = 524288;       // 512 KB
+  const TICK_BATCH_FLUSH_MS = 100;       // 10 Hz
+  const TICK_BATCH_MAX_COUNT = 25;
 
-  function postTelemetry(payload) {
-    try {
-      const webkit = window.webkit;
-      if (
-        webkit &&
-        webkit.messageHandlers &&
-        webkit.messageHandlers.qxTelemetry
-      ) {
-        webkit.messageHandlers.qxTelemetry.postMessage(payload);
-      }
-    } catch (_) {
-      // Never disturb host page execution if native handler is unavailable.
-    }
-  }
+  let nextSocketId = 1;
+  let globalSeq = 0;
+
+  const socketMetaMap = new WeakMap();
+  const pendingBySocket = Object.create(null);
+  const chainBySocket = Object.create(null);
+  const textDecoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+
+  let tickBatchBuffer = [];
+  let tickBatchSocketId = 0;
+  let tickBatchTimer = null;
 
   function monotonicSeconds() {
     if (typeof performance !== "undefined" && typeof performance.now === "function") {
@@ -50,21 +47,122 @@
     return Date.now() / 1000.0;
   }
 
+  function postEnvelope(kind, socketId, payload, reservedSeq) {
+    try {
+      const webkit = window.webkit;
+      if (
+        webkit &&
+        webkit.messageHandlers &&
+        webkit.messageHandlers.qxTelemetry
+      ) {
+        const seq = typeof reservedSeq === "number" ? reservedSeq : ++globalSeq;
+        webkit.messageHandlers.qxTelemetry.postMessage({
+          v: 2,
+          kind: kind,
+          seq: seq,
+          sentAtMs: Date.now(),
+          socketId: socketId,
+          payload: payload,
+        });
+      }
+    } catch (_) {
+      // Never disturb host page execution if native handler is unavailable.
+    }
+  }
+
+  function flushTickBatch() {
+    if (tickBatchTimer !== null) {
+      clearTimeout(tickBatchTimer);
+      tickBatchTimer = null;
+    }
+    if (tickBatchBuffer.length === 0) {
+      return;
+    }
+    const ticks = tickBatchBuffer;
+    const sid = tickBatchSocketId;
+    tickBatchBuffer = [];
+    postEnvelope(
+      "tick_batch",
+      sid,
+      {
+        flushMonoSec: monotonicSeconds(),
+        ticks: ticks,
+        eventTag: "tick_batch",
+        byteLength: ticks.length,
+      }
+    );
+  }
+
+  function enqueueTickBatchItems(socketId, items) {
+    tickBatchSocketId = socketId;
+    for (let i = 0; i < items.length; i++) {
+      tickBatchBuffer.push(items[i]);
+    }
+    if (tickBatchBuffer.length >= TICK_BATCH_MAX_COUNT) {
+      flushTickBatch();
+    } else if (tickBatchTimer === null) {
+      tickBatchTimer = setTimeout(flushTickBatch, TICK_BATCH_FLUSH_MS);
+    }
+  }
+
   function arrayBufferToBase64(buffer) {
     const bytes = new Uint8Array(buffer);
     const totalLength = bytes.byteLength;
-    const cappedLength = Math.min(totalLength, MAX_BINARY_BYTES);
+    if (totalLength > MAX_BINARY_BYTES) {
+      return {
+        base64: "",
+        byteLength: totalLength,
+        truncated: true,
+      };
+    }
     let binary = "";
     const chunkSize = 0x8000;
-    for (let offset = 0; offset < cappedLength; offset += chunkSize) {
-      const slice = bytes.subarray(offset, Math.min(offset + chunkSize, cappedLength));
+    for (let offset = 0; offset < totalLength; offset += chunkSize) {
+      const slice = bytes.subarray(offset, Math.min(offset + chunkSize, totalLength));
       binary += String.fromCharCode.apply(null, slice);
     }
     return {
       base64: btoa(binary),
       byteLength: totalLength,
-      truncated: totalLength > MAX_BINARY_BYTES,
+      truncated: false,
     };
+  }
+
+  function decodeBufferToString(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const view = bytes.byteLength > 0 && bytes[0] === 0x04 ? bytes.subarray(1) : bytes;
+    if (textDecoder) {
+      return textDecoder.decode(view);
+    }
+    let out = "";
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < view.byteLength; offset += chunkSize) {
+      const slice = view.subarray(offset, Math.min(offset + chunkSize, view.byteLength));
+      out += String.fromCharCode.apply(null, slice);
+    }
+    return out;
+  }
+
+  function parseBinaryHeader(text) {
+    const match = text.match(/^45(\d+)-/);
+    if (!match) {
+      return null;
+    }
+    const count = Math.max(1, parseInt(match[1], 10) || 1);
+    const bracketIdx = text.indexOf("[");
+    let eventName = "binary_event";
+    if (bracketIdx !== -1) {
+      const nameMatch = text.slice(bracketIdx).match(/^\[\s*"([^"]+)"/);
+      if (nameMatch) {
+        eventName = nameMatch[1];
+      }
+    }
+    return { count: count, eventName: eventName };
+  }
+
+  function isTickEventName(name) {
+    const lower = String(name || "").toLowerCase();
+    return lower === "quotes/stream" || lower === "quotes/update" || lower === "tick";
   }
 
   function extractEngineIOEventTag(text) {
@@ -75,13 +173,9 @@
     if (text === "3") return "eio_pong";
     if (text.startsWith("0")) return "eio_open";
     if (text.startsWith("40")) return "sio_connect";
-    if (text.startsWith("451-")) {
-      const bracketIdx = text.indexOf("[");
-      if (bracketIdx !== -1) {
-        const match = text.slice(bracketIdx).match(/^\[\s*"([^"]+)"/);
-        return match ? "451-:" + match[1] : "451-binary-header";
-      }
-      return "451-binary-header";
+    const binHdr = parseBinaryHeader(text);
+    if (binHdr) {
+      return "45" + binHdr.count + "-:" + binHdr.eventName;
     }
     if (text.startsWith("42")) {
       const match = text.slice(2).match(/^\[\s*"([^"]+)"/);
@@ -90,194 +184,327 @@
     return "text";
   }
 
-  function forwardInboundMessage(socketId, url, data) {
-    const ts = monotonicSeconds();
-    const epochMs = Date.now();
+  function tryDecodeTicksFromBinary(buffer, captureMonoSec) {
+    try {
+      if (buffer.byteLength > MAX_BINARY_BYTES) {
+        return null;
+      }
+      const jsonText = decodeBufferToString(buffer);
+      const parsed = JSON.parse(jsonText);
+      const rows = Array.isArray(parsed)
+        ? (Array.isArray(parsed[0]) ? parsed : [parsed])
+        : [];
+      const ticks = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const symbol = row[0];
+        const ts = Number(row[1]);
+        const price = Number(row[2]);
+        if (
+          typeof symbol === "string" &&
+          symbol.length > 0 &&
+          Number.isFinite(ts) &&
+          ts > 0 &&
+          Number.isFinite(price) &&
+          price > 0
+        ) {
+          ticks.push({
+            symbol: symbol,
+            ts: ts > 1e12 ? ts / 1000.0 : ts,
+            price: price,
+            captureMonoSec: captureMonoSec,
+          });
+        }
+      }
+      return ticks.length > 0 ? ticks : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function handleDecodedInbound(socketId, url, data, tsMono, epochMs, seq) {
+    if (!pendingBySocket[socketId]) {
+      pendingBySocket[socketId] = [];
+    }
+    const queue = pendingBySocket[socketId];
 
     if (typeof data === "string") {
+      const binHdr = parseBinaryHeader(data);
+      if (binHdr) {
+        const tickEvent = isTickEventName(binHdr.eventName);
+        if (tickEvent && binHdr.count === 1) {
+          // Hold ws_text; suppress both text and binary if JS decodes into tick_batch cleanly.
+          queue.push({
+            eventName: binHdr.eventName,
+            isTick: true,
+            heldText: data,
+            heldSeq: seq,
+            heldMonoSec: tsMono,
+            heldEpochMs: epochMs,
+          });
+          if (queue.length > 128) {
+            queue.splice(0, queue.length - 128);
+          }
+          return;
+        }
+        // Non-tick 45N- frame: record N binary slots and forward header untouched to Swift.
+        for (let i = 0; i < binHdr.count; i++) {
+          queue.push({
+            eventName: binHdr.eventName,
+            isTick: false,
+            heldText: null,
+            heldSeq: seq,
+            heldMonoSec: tsMono,
+            heldEpochMs: epochMs,
+          });
+        }
+        if (queue.length > 128) {
+          queue.splice(0, queue.length - 128);
+        }
+      }
+
       const truncated = data.length > MAX_TEXT_PREVIEW_CHARS;
-      postTelemetry({
-        kind: "ws_inbound_text",
-        socketId: socketId,
-        url: url,
-        eventTag: extractEngineIOEventTag(data),
-        payload: truncated ? data.slice(0, MAX_TEXT_PREVIEW_CHARS) : data,
-        byteLength: data.length,
-        truncated: truncated,
-        monotonicSec: ts,
-        epochMs: epochMs,
-      });
+      postEnvelope(
+        "ws_text",
+        socketId,
+        {
+          url: url,
+          eventTag: extractEngineIOEventTag(data),
+          text: truncated ? data.slice(0, MAX_TEXT_PREVIEW_CHARS) : data,
+          byteLength: data.length,
+          truncated: truncated,
+          monotonicSec: tsMono,
+          epochMs: epochMs,
+        },
+        seq
+      );
       return;
     }
 
     if (data instanceof ArrayBuffer) {
+      const pending = queue.length > 0 ? queue.shift() : null;
+
+      if (pending && pending.isTick) {
+        const ticks = tryDecodeTicksFromBinary(data, tsMono);
+        if (ticks) {
+          enqueueTickBatchItems(socketId, ticks);
+          return;
+        }
+        // Fallback: forward held ws_text header first, then binary/truncated marker so Swift stays in sync.
+        if (pending.heldText) {
+          const textTrunc = pending.heldText.length > MAX_TEXT_PREVIEW_CHARS;
+          postEnvelope(
+            "ws_text",
+            socketId,
+            {
+              url: url,
+              eventTag: extractEngineIOEventTag(pending.heldText),
+              text: textTrunc ? pending.heldText.slice(0, MAX_TEXT_PREVIEW_CHARS) : pending.heldText,
+              byteLength: pending.heldText.length,
+              truncated: textTrunc,
+              monotonicSec: pending.heldMonoSec,
+              epochMs: pending.heldEpochMs,
+            },
+            pending.heldSeq
+          );
+        }
+      }
+
       const encoded = arrayBufferToBase64(data);
-      postTelemetry({
-        kind: "ws_inbound_binary",
-        socketId: socketId,
-        url: url,
-        eventTag: "binary_frame",
-        base64: encoded.base64,
-        byteLength: encoded.byteLength,
-        truncated: encoded.truncated,
-        monotonicSec: ts,
-        epochMs: epochMs,
-      });
+      postEnvelope(
+        "ws_binary",
+        socketId,
+        {
+          url: url,
+          eventTag: pending ? "bin:" + pending.eventName : "binary_frame",
+          base64: encoded.base64,
+          byteLength: encoded.byteLength,
+          truncated: encoded.truncated,
+          monotonicSec: tsMono,
+          epochMs: epochMs,
+        },
+        seq
+      );
+    }
+  }
+
+  function forwardInboundMessage(socketId, url, rawData) {
+    const tsMono = monotonicSeconds();
+    const epochMs = Date.now();
+    const seq = ++globalSeq;
+
+    const existingChain = chainBySocket[socketId];
+    const isBlob = typeof Blob !== "undefined" && rawData instanceof Blob;
+
+    if (!isBlob && !existingChain) {
+      handleDecodedInbound(socketId, url, rawData, tsMono, epochMs, seq);
       return;
     }
 
-    if (typeof Blob !== "undefined" && data instanceof Blob) {
-      data
-        .arrayBuffer()
+    const basePromise = existingChain || Promise.resolve();
+    let nextPromise;
+    if (isBlob) {
+      const bufPromise = rawData.arrayBuffer().catch(function () {
+        return null;
+      });
+      nextPromise = basePromise
+        .then(function () {
+          return bufPromise;
+        })
         .then(function (buf) {
-          const encoded = arrayBufferToBase64(buf);
-          postTelemetry({
-            kind: "ws_inbound_binary",
-            socketId: socketId,
-            url: url,
-            eventTag: "binary_blob",
-            base64: encoded.base64,
-            byteLength: encoded.byteLength,
-            truncated: encoded.truncated,
-            monotonicSec: ts,
-            epochMs: epochMs,
-          });
+          if (buf) {
+            handleDecodedInbound(socketId, url, buf, tsMono, epochMs, seq);
+          }
+        })
+        .catch(function () {});
+    } else {
+      nextPromise = basePromise
+        .then(function () {
+          handleDecodedInbound(socketId, url, rawData, tsMono, epochMs, seq);
         })
         .catch(function () {});
     }
+
+    chainBySocket[socketId] = nextPromise;
+    nextPromise.finally(function () {
+      if (chainBySocket[socketId] === nextPromise) {
+        delete chainBySocket[socketId];
+      }
+    });
   }
 
-  function KairosObservedWebSocket(url, protocols) {
-    const ws =
-      arguments.length > 1
-        ? new NativeWebSocket(url, protocols)
-        : new NativeWebSocket(url);
-
-    const socketId = nextSocketId++;
-    const resolvedUrl = String(url);
-
-    // Passive lifecycle & inbound listeners only; never wraps or mutates ws.send().
-    try {
-      ws.addEventListener("open", function () {
-        postTelemetry({
-          kind: "ws_lifecycle",
-          state: "open",
-          socketId: socketId,
-          url: resolvedUrl,
-          monotonicSec: monotonicSeconds(),
-          epochMs: Date.now(),
-        });
-      });
-
-      ws.addEventListener("close", function (event) {
-        postTelemetry({
-          kind: "ws_lifecycle",
-          state: "close",
-          socketId: socketId,
-          url: resolvedUrl,
-          code: event ? event.code : 0,
-          reason: event && event.reason ? String(event.reason) : "",
-          monotonicSec: monotonicSeconds(),
-          epochMs: Date.now(),
-        });
-      });
-
-      ws.addEventListener("error", function () {
-        postTelemetry({
-          kind: "ws_lifecycle",
-          state: "error",
-          socketId: socketId,
-          url: resolvedUrl,
-          monotonicSec: monotonicSeconds(),
-          epochMs: Date.now(),
-        });
-      });
-
-      ws.addEventListener("message", function (event) {
-        if (event && event.data !== undefined) {
-          forwardInboundMessage(socketId, resolvedUrl, event.data);
-        }
-      });
-    } catch (_) {
-      // Never break page socket instantiation.
-    }
-
-    return ws;
+  function clearSocketState(socketId) {
+    delete pendingBySocket[socketId];
+    delete chainBySocket[socketId];
   }
 
-  KairosObservedWebSocket.prototype = NativeWebSocket.prototype;
-  Object.setPrototypeOf(KairosObservedWebSocket, NativeWebSocket);
-
-  // Preserve standard WebSocket static constants (CONNECTING, OPEN, CLOSING, CLOSED).
-  ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (constantName) {
-    if (constantName in NativeWebSocket) {
-      Object.defineProperty(KairosObservedWebSocket, constantName, {
-        value: NativeWebSocket[constantName],
+  // Single-wrap NativeWebSocket.prototype.send to passively observe Engine.IO "2" ping frames.
+  if (!NativeWebSocket.prototype.__kairosPingTapInstalled) {
+    const origSend = NativeWebSocket.prototype.send;
+    if (typeof origSend === "function") {
+      Object.defineProperty(NativeWebSocket.prototype, "__kairosPingTapInstalled", {
+        value: true,
         writable: false,
-        enumerable: true,
         configurable: false,
       });
-    }
-  });
-
-  window.WebSocket = KairosObservedWebSocket;
-
-  // Read-only DOM sentiment sampler for Day-1 Protocol Spike check (g).
-  // Strictly passive: queries read-only textContent at <= 0.5 Hz, never mutates DOM.
-  let lastSentimentDigest = "";
-  function sampleReadOnlySentimentDOM() {
-    try {
-      if (!document || !document.body) {
-        return;
-      }
-      const selectors = [
-        "[class*='sentiment']",
-        "[class*='mood']",
-        "[class*='traders-mood']",
-        "[class*='deal-bar']",
-        "[data-sentiment]",
-      ];
-      const matches = [];
-      for (let i = 0; i < selectors.length; i++) {
-        const nodes = document.querySelectorAll(selectors[i]);
-        for (let j = 0; j < nodes.length && matches.length < 4; j++) {
-          const text = (nodes[j].textContent || "").trim().replace(/\s+/g, " ");
-          if (text.length > 0 && text.length <= 120) {
-            matches.push({
-              selector: selectors[i],
-              text: text,
-            });
+      NativeWebSocket.prototype.send = function (data) {
+        try {
+          if (data === "2") {
+            const meta = socketMetaMap.get(this);
+            if (meta) {
+              postEnvelope("ws_ping_sent", meta.socketId, {
+                url: meta.url,
+                eventTag: "eio_ping_sent",
+                monotonicSec: monotonicSeconds(),
+                epochMs: Date.now(),
+              });
+            }
           }
+        } catch (_) {
+          // Never interfere with host WebSocket.send.
         }
-      }
-      if (matches.length > 0) {
-        const digest = JSON.stringify(matches);
-        if (digest !== lastSentimentDigest) {
-          lastSentimentDigest = digest;
-          postTelemetry({
-            kind: "dom_sentiment_probe",
-            eventTag: "dom_sentiment",
-            payload: digest,
-            monotonicSec: monotonicSeconds(),
-            epochMs: Date.now(),
-          });
-        }
-      }
-    } catch (_) {
-      // Read-only probe must never throw into host page.
+        return origSend.apply(this, arguments);
+      };
     }
   }
 
-  // Throttle passive DOM sentiment check to once every 2.5 seconds (0.4 Hz).
-  if (typeof window.setInterval === "function") {
-    window.setInterval(sampleReadOnlySentimentDOM, 2500);
-  }
+  // Constructor-only passive Proxy: NEVER proxies the returned WebSocket instance.
+  const nativeToString = Function.prototype.toString.call(NativeWebSocket);
+  const ProxiedWS = new Proxy(NativeWebSocket, {
+    construct(target, args, newTarget) {
+      const ws = Reflect.construct(
+        target,
+        args,
+        newTarget === ProxiedWS ? target : newTarget
+      );
 
-  postTelemetry({
-    kind: "sniffer_ready",
-    eventTag: "sniffer_ready",
-    url: String(window.location ? window.location.href : ""),
-    monotonicSec: monotonicSeconds(),
-    epochMs: Date.now(),
+      const socketId = nextSocketId++;
+      const resolvedUrl = args && args.length > 0 ? String(args[0]) : "";
+      socketMetaMap.set(ws, { socketId: socketId, url: resolvedUrl });
+      pendingBySocket[socketId] = [];
+
+      try {
+        ws.addEventListener(
+          "open",
+          function () {
+            postEnvelope("ws_lifecycle", socketId, {
+              state: "open",
+              url: resolvedUrl,
+              eventTag: "open",
+              monotonicSec: monotonicSeconds(),
+              epochMs: Date.now(),
+            });
+          },
+          { passive: true }
+        );
+
+        ws.addEventListener(
+          "close",
+          function (event) {
+            flushTickBatch();
+            clearSocketState(socketId);
+            postEnvelope("ws_lifecycle", socketId, {
+              state: "close",
+              url: resolvedUrl,
+              eventTag: "close",
+              code: event ? event.code : 0,
+              reason: event && event.reason ? String(event.reason) : "",
+              monotonicSec: monotonicSeconds(),
+              epochMs: Date.now(),
+            });
+          },
+          { passive: true }
+        );
+
+        ws.addEventListener(
+          "error",
+          function () {
+            clearSocketState(socketId);
+            postEnvelope("ws_lifecycle", socketId, {
+              state: "error",
+              url: resolvedUrl,
+              eventTag: "error",
+              monotonicSec: monotonicSeconds(),
+              epochMs: Date.now(),
+            });
+          },
+          { passive: true }
+        );
+
+        ws.addEventListener(
+          "message",
+          function (event) {
+            if (event && event.data !== undefined) {
+              forwardInboundMessage(socketId, resolvedUrl, event.data);
+            }
+          },
+          { passive: true }
+        );
+      } catch (_) {
+        // Never break page socket instantiation.
+      }
+
+      return ws;
+    },
+    get(target, prop, receiver) {
+      if (prop === "toString") {
+        return function () {
+          return nativeToString;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
   });
+
+  window.WebSocket = ProxiedWS;
+
+  if (window === window.top) {
+    postEnvelope("sniffer_ready", 0, {
+      eventTag: "sniffer_ready",
+      url: String(window.location ? window.location.href : ""),
+      monotonicSec: monotonicSeconds(),
+      epochMs: Date.now(),
+    });
+  }
 })();

@@ -60,30 +60,97 @@ final class ScanSelectionAndTimeframeTests: XCTestCase {
         let settingsAbort = await fsm.onTimeframeOrEntryModeChanged()
         XCTAssertEqual(settingsAbort, .aborted(symbol: "EURUSD_otc", reason: "settings changed"))
 
-        // 3. Late-Tick Slippage Cancel Guard: |price - armPrice| > 0.35 * 0.0010 * 1.1000 = 0.000385
-        _ = await fsm.beginArming(candidate: cand, secondsToClose: 2)
-        let slippageAbort = await fsm.confirmNextCandle(
-            candidate: cand,
-            currentPrice: 1.1010, // diff 0.0010 > 0.000385
-            sigmaEWMA: 0.0010,
-            nowServerEpoch: 1_750_000_060
+        // 3. KairOS v2 anti-repaint lockSignal: locks immutably per ActiveLockScope until targetExpiryEpochSec
+        let key1 = SignalKey(
+            symbol: "EURUSD_otc",
+            marketKind: .otc,
+            timeframe: .m1,
+            expiryMode: .timer,
+            durationSec: 60,
+            anchorEpochSec: 1_750_000_060,
+            sessionEpoch: 0
         )
-        XCTAssertEqual(slippageAbort, .aborted(symbol: "EURUSD_otc", reason: "Missed Entry — Skipped"))
-
-        // 4. Within slippage tolerance -> CONFIRMED, and mid-flight changes never alter CONFIRMED
-        let confirmed = await fsm.confirmNextCandle(
-            candidate: cand,
-            currentPrice: 1.1001,
-            sigmaEWMA: 0.0010,
-            nowServerEpoch: 1_750_000_060
+        let locked1 = LockedSignal(
+            key: key1,
+            symbol: "EURUSD_otc",
+            displayName: "EUR/USD (OTC)",
+            marketKind: .otc,
+            timeframe: .m1,
+            direction: .call,
+            strategyID: .s1QuantMeanReversion,
+            entryMode: .nextCandle,
+            expiryMode: .timer,
+            expiryHorizon: .s60,
+            durationSec: 60,
+            lockedAtEpochSec: 1_750_000_060,
+            tradeStartEpochSec: 1_750_000_060,
+            targetExpiryEpochSec: 1_750_000_120,
+            referencePrice: 1.1001,
+            atr14: 0.0008,
+            payoutDecimal: 0.85,
+            tier: .higher,
+            confluencePct: 83,
+            effectiveConfirmations: 3,
+            strongConfirmations: 1,
+            confirmations: [],
+            estimatedWinRate: 0.61,
+            expectedValue: 0.1285,
+            sampleCount: 40,
+            regime: .meanReverting,
+            legacyCandidate: cand
         )
-        if case .confirmed = confirmed {
+        let stateLocked = await fsm.lockSignal(locked1, serverNow: 1_750_000_060)
+        if case .lockedSignal(let active) = stateLocked {
+            XCTAssertEqual(active.id, locked1.id)
+            // Re-evaluating 1s later in rolling TIMER mode must NEVER overwrite or repaint the locked signal
+            let key2 = SignalKey(
+                symbol: "EURUSD_otc",
+                marketKind: .otc,
+                timeframe: .m1,
+                expiryMode: .timer,
+                durationSec: 60,
+                anchorEpochSec: 1_750_000_061,
+                sessionEpoch: 0
+            )
+            let duplicate = LockedSignal(
+                key: key2,
+                symbol: "EURUSD_otc",
+                displayName: "EUR/USD (OTC)",
+                marketKind: .otc,
+                timeframe: .m1,
+                direction: .put,
+                strategyID: .s1QuantMeanReversion,
+                entryMode: .nextCandle,
+                expiryMode: .timer,
+                expiryHorizon: .s60,
+                durationSec: 60,
+                lockedAtEpochSec: 1_750_000_061,
+                tradeStartEpochSec: 1_750_000_061,
+                targetExpiryEpochSec: 1_750_000_121,
+                referencePrice: 1.1005,
+                atr14: 0.0008,
+                payoutDecimal: 0.85,
+                tier: .elite,
+                confluencePct: 94,
+                effectiveConfirmations: 5,
+                strongConfirmations: 2,
+                confirmations: [],
+                estimatedWinRate: 0.65,
+                expectedValue: 0.20,
+                sampleCount: 40,
+                regime: .meanReverting
+            )
+            let afterRescan = await fsm.lockSignal(duplicate, serverNow: 1_750_000_061)
+            XCTAssertEqual(afterRescan, stateLocked)
+            // Mid-flight pair/settings notifications never alter an active lock; explicit Reset clears it
             let afterPairChange = await fsm.onSelectedPairChanged()
             let afterSettingsChange = await fsm.onTimeframeOrEntryModeChanged()
-            XCTAssertEqual(afterPairChange, confirmed)
-            XCTAssertEqual(afterSettingsChange, confirmed)
+            XCTAssertEqual(afterPairChange, stateLocked)
+            XCTAssertEqual(afterSettingsChange, stateLocked)
+            let afterReset = await fsm.resetActiveLock()
+            XCTAssertEqual(afterReset, .idle)
         } else {
-            XCTFail("Expected confirmed state")
+            XCTFail("Expected lockedSignal state")
         }
     }
 
