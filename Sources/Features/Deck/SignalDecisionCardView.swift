@@ -492,7 +492,7 @@ public struct SignalDecisionCardView: View {
             switch regime {
             case .trending: return "TRD"
             case .meanReverting: return "MRV"
-            case .randomWalk: return "RNG"
+            case .chopOrRandomWalk: return "RNG"
             }
         }()
 
