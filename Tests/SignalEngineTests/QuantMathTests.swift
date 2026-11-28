@@ -122,6 +122,146 @@ final class QuantMathTests: XCTestCase {
         }
     }
 
+    // MARK: - 4. HTFSynthesizer 5m/10m/30m Zero-Lookahead Rollup
+
+    func testHTFSynthesizerZeroLookaheadRollup5m10m30m() {
+        let synth = HTFSynthesizer()
+        // Align baseEpoch to exact 30m boundary (1_749_999_600 % 1800 == 0)
+        let baseEpoch: TimeInterval = 1_749_999_600
+        // Create 63 1m bars: 2 full 30m bars (60 bars) + 3 partial bars in the 3rd 30m bucket
+        var m1Bars: [ClosedCandle] = []
+        for i in 0..<63 {
+            let open = 1.1000 + Double(i) * 0.0001
+            let close = open + 0.00005
+            m1Bars.append(
+                ClosedCandle(
+                    symbol: "EURUSD",
+                    timeframe: .m1,
+                    openTime: baseEpoch + Double(i * 60),
+                    open: open,
+                    high: close + 0.0002,
+                    low: open - 0.0002,
+                    close: close
+                )
+            )
+        }
+        let serverNow = baseEpoch + Double(63 * 60)
+        let bundle = synth.synthesizeStandardHTFs(
+            symbol: "EURUSD",
+            m1Bars: m1Bars,
+            hydratedByTimeframe: [:],
+            serverNow: serverNow,
+            sessionEpoch: 1
+        )
+
+        let bars5m = bundle.barsByTimeframe[.m5] ?? []
+        let bars10m = bundle.barsByTimeframe[.m10] ?? []
+        let bars30m = bundle.barsByTimeframe[.m30] ?? []
+
+        // 63m => 12 closed 5m bars (60m), 6 closed 10m bars (60m), 2 closed 30m bars (60m); 3 trailing bars excluded
+        XCTAssertEqual(bars5m.count, 12)
+        XCTAssertEqual(bars10m.count, 6)
+        XCTAssertEqual(bars30m.count, 2)
+
+        // Verify exact OHLC rollup of first 5m bar (m1 indices 0..<5)
+        XCTAssertEqual(bars5m[0].open, m1Bars[0].open, accuracy: 1e-12)
+        XCTAssertEqual(bars5m[0].close, m1Bars[4].close, accuracy: 1e-12)
+        XCTAssertEqual(bars5m[0].high, m1Bars[0..<5].map(\.high).max() ?? 0, accuracy: 1e-12)
+        XCTAssertEqual(bars5m[0].low, m1Bars[0..<5].map(\.low).min() ?? 0, accuracy: 1e-12)
+
+        // Zero-lookahead: mutating trailing partial bars (indices 60..<63) must NEVER alter closed HTF bars
+        var mutated = m1Bars
+        for idx in 60..<63 {
+            mutated[idx] = ClosedCandle(
+                symbol: "EURUSD",
+                timeframe: .m1,
+                openTime: m1Bars[idx].openTime,
+                open: 9.0, high: 9.5, low: 8.5, close: 9.2
+            )
+        }
+        let mutatedBundle = synth.synthesizeStandardHTFs(
+            symbol: "EURUSD",
+            m1Bars: mutated,
+            hydratedByTimeframe: [:],
+            serverNow: serverNow,
+            sessionEpoch: 1
+        )
+        XCTAssertEqual(mutatedBundle.barsByTimeframe[.m5], bars5m)
+        XCTAssertEqual(mutatedBundle.barsByTimeframe[.m10], bars10m)
+        XCTAssertEqual(mutatedBundle.barsByTimeframe[.m30], bars30m)
+    }
+
+    // MARK: - 5. Orthogonal 5-Family Confluence, Pin-Risk Veto & S6 Microstructure Gate
+
+    func testOrthogonalConfluencePinRiskVetoNewsShockAndS6MicrostructureGate() {
+        let baseEpoch: TimeInterval = 1_750_000_000
+
+        // 1. Flat zero-volatility bars -> Pin-Risk veto blocks any signal lock
+        let flatBars = (0..<140).map { i in
+            ClosedCandle(
+                symbol: "EURUSD",
+                timeframe: .m1,
+                openTime: baseEpoch + Double(i * 60),
+                open: 1.1000, high: 1.1000, low: 1.1000, close: 1.1000
+            )
+        }
+        let flatEval = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: flatBars,
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: baseEpoch + Double(140 * 60),
+            liveNewsShockVeto: false,
+            crowdTrapReading: nil
+        )
+        XCTAssertNil(flatEval.direction)
+        XCTAssertNotNil(flatEval.noSignalReason)
+        XCTAssertTrue(flatEval.featureSnapshot.regime.isPinRiskBlocked)
+
+        // 2. Live News-Shock hard veto blocks signal even on active trending candles
+        let trendBars = makeSyntheticCandles(count: 140, trending: true, seed: 101)
+        let shockEval = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: trendBars,
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: baseEpoch + Double(140 * 60),
+            liveNewsShockVeto: true,
+            crowdTrapReading: nil
+        )
+        XCTAssertNil(shockEval.direction)
+        XCTAssertNotNil(shockEval.noSignalReason)
+
+        // 3. S6 Ultra-Short 30s spot without signed microstructure ticks MUST NOT emit unverified direction
+        let spotNoTicks = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD_otc",
+            candles: trendBars,
+            timeframe: .s30,
+            marketKind: .otc,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s30,
+            serverNow: baseEpoch + Double(140 * 60),
+            liveNewsShockVeto: false,
+            crowdTrapReading: nil
+        )
+        XCTAssertNil(spotNoTicks.direction)
+        XCTAssertNotNil(spotNoTicks.noSignalReason)
+
+        // 4. QuantMathEngine snapshot determinism & finite outputs
+        let snap1 = QuantMathEngine.evaluateSnapshot(candles: trendBars, timeframe: .m1)
+        let snap2 = QuantMathEngine.evaluateSnapshot(candles: trendBars, timeframe: .m1)
+        XCTAssertEqual(snap1.atr14, snap2.atr14, accuracy: 1e-12)
+        XCTAssertTrue(snap1.atr14.isFinite)
+        XCTAssertGreaterThan(snap1.atr14, 0.0)
+    }
+
     // MARK: - Helper
 
     private func makeSyntheticCandles(count: Int, trending: Bool, seed: UInt64) -> [ClosedCandle] {

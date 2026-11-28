@@ -140,4 +140,50 @@ final class RiskAndBootstrapTests: XCTestCase {
         XCTAssertLessThanOrEqual(run1.p95MaxDrawdown, run1.p99MaxDrawdown)
         XCTAssertLessThan(run1.p95MaxDrawdown, 0.25)
     }
+
+    func testModeASingleSniperVsModeBOneStepRecoveryAndStep2Lockout() async throws {
+        let demoLedger = LedgerStore<DemoMode>(dbPool: pools.ledgerDemoPool)
+        let guardActor = SessionRiskGuard<DemoMode>(ledgerStore: demoLedger)
+        let t0: TimeInterval = 1_750_000_000
+        try await guardActor.syncAccountBalance(1_000.0, nowServerEpoch: t0)
+
+        // 1. Mode A (Single Sniper): never activates Step-1 recovery after a loss
+        try await guardActor.setRecoveryPolicy(.singleSniper)
+        let policyA = await guardActor.currentRecoveryPolicy()
+        XCTAssertEqual(policyA, .singleSniper)
+
+        _ = try await guardActor.onPassiveOrderOpened(symbol: "EURUSD_otc", stake: 10.0, equity: 1_000.0, nowServerEpoch: t0 + 10)
+        let afterModeALoss = try await guardActor.onPassiveOrderClosed(symbol: "EURUSD_otc", profit: -10.0, isWin: false, equity: 990.0, nowServerEpoch: t0 + 70)
+        if case .recoveryStep1Active = afterModeALoss {
+            XCTFail("Mode A Single Sniper must never enter recoveryStep1Active")
+        }
+        let stepA = await guardActor.currentRecoveryStep()
+        XCTAssertEqual(stepA, .base)
+
+        // 2. Reset & verify Mode B (1-Step Recovery): caps strictly at 1 step and locks out on Step-2 / failure
+        try await demoLedger.resetDemoSandbox()
+        let guardB = SessionRiskGuard<DemoMode>(ledgerStore: demoLedger)
+        try await guardB.syncAccountBalance(1_000.0, nowServerEpoch: t0 + 200)
+        try await guardB.setRecoveryPolicy(.oneStepRecovery)
+        let policyB = await guardB.currentRecoveryPolicy()
+        XCTAssertEqual(policyB, .oneStepRecovery)
+
+        // Base loss #1
+        _ = try await guardB.onPassiveOrderOpened(symbol: "EURUSD_otc", stake: 10.0, equity: 1_000.0, nowServerEpoch: t0 + 210)
+        _ = try await guardB.onPassiveOrderClosed(symbol: "EURUSD_otc", profit: -10.0, isWin: false, equity: 990.0, nowServerEpoch: t0 + 270)
+
+        // Step-1 loss #2 followed by Step-2 escalation -> MUST lock out (never unbounded Martingale)
+        _ = try await guardB.onPassiveOrderOpened(symbol: "EURUSD_otc", stake: 18.0, equity: 990.0, nowServerEpoch: t0 + 300)
+        let afterStep1Loss = try await guardB.onPassiveOrderClosed(symbol: "EURUSD_otc", profit: -18.0, isWin: false, equity: 972.0, nowServerEpoch: t0 + 360)
+        let afterStep2Attempt = try await guardB.onPassiveOrderOpened(symbol: "EURUSD_otc", stake: 32.0, equity: 972.0, nowServerEpoch: t0 + 390)
+
+        let lockedOut: Bool = {
+            if case .cooldownLocked = afterStep1Loss { return true }
+            if case .dailyStopLocked = afterStep1Loss { return true }
+            if case .cooldownLocked = afterStep2Attempt { return true }
+            if case .dailyStopLocked = afterStep2Attempt { return true }
+            return false
+        }()
+        XCTAssertTrue(lockedOut, "Mode B must enforce hard lockout on failed Step-1 / Step-2 escalation (afterStep1=\(afterStep1Loss), afterStep2=\(afterStep2Attempt))")
+    }
 }

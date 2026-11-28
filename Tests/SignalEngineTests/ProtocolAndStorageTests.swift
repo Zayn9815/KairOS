@@ -432,6 +432,134 @@ final class ProtocolAndStorageTests: XCTestCase {
         XCTAssertEqual(stats.totalObserved, 40)
     }
 
+    // MARK: - 5. KairOS v2 History Chunk OHLC Ordering, AppMetaKey & 16-bit WAV Synthesis
+
+    func testHistoryChunkOHLCOrderingDetectionAndV2AppMetaPersistence() async throws {
+        let parser = QuotexFrameParser()
+
+        func parseChunk(payload: String, mono: Double) async -> [ClosedCandle] {
+            for tag in ["history/list/v2", "history/load", "candles/load"] {
+                _ = await parser.parseTextFrame("451-[\"\(tag)\",{\"_placeholder\":true,\"num\":0}]", monotonicArrivalSec: mono)
+                let events = await parser.parseBinaryFrame(Data([0x04]) + Data(payload.utf8), monotonicArrivalSec: mono + 0.05)
+                if case .historyChunk(_, _, _, let bars) = events.first, !bars.isEmpty {
+                    return bars
+                }
+            }
+            return []
+        }
+
+        // Chunk A: [t, o, h, l, c] standard ordering
+        let ohlcPayload = """
+        {"asset":"EURUSD_otc","period":60,"history":[
+          [1750000000, 1.1000, 1.1030, 1.0980, 1.1020],
+          [1750000060, 1.1020, 1.1040, 1.1005, 1.1010],
+          [1750000120, 1.1010, 1.1050, 1.0990, 1.1045]
+        ]}
+        """
+        let ohlcBars = await parseChunk(payload: ohlcPayload, mono: 10.0)
+        XCTAssertEqual(ohlcBars.count, 3)
+        for bar in ohlcBars {
+            XCTAssertGreaterThanOrEqual(bar.high, max(bar.open, bar.close))
+            XCTAssertLessThanOrEqual(bar.low, min(bar.open, bar.close))
+        }
+
+        // Chunk B: [t, o, c, h, l] Quotex alternative ordering
+        let ochlPayload = """
+        {"asset":"EURUSD_otc","period":60,"history":[
+          [1750000180, 1.1000, 1.1020, 1.1040, 1.0980],
+          [1750000240, 1.1020, 1.0995, 1.1035, 1.0970],
+          [1750000300, 1.0995, 1.1030, 1.1055, 1.0990]
+        ]}
+        """
+        let ochlBars = await parseChunk(payload: ochlPayload, mono: 11.0)
+        XCTAssertEqual(ochlBars.count, 3)
+        for bar in ochlBars {
+            XCTAssertGreaterThanOrEqual(bar.high, max(bar.open, bar.close))
+            XCTAssertLessThanOrEqual(bar.low, min(bar.open, bar.close))
+        }
+        if let first = ochlBars.first {
+            XCTAssertEqual(first.close, 1.1020, accuracy: 1e-6)
+            XCTAssertEqual(first.high, 1.1040, accuracy: 1e-6)
+            XCTAssertEqual(first.low, 1.0980, accuracy: 1e-6)
+        }
+
+        // Verify all 7 v2 AppMetaKey persistence values in MarketDataStore (zero UserDefaults)
+        let marketStore = MarketDataStore(dbPool: pools.marketPool)
+        try await marketStore.setMeta(.selectedThemeID, value: KairOSThemeID.pureStealthOLED.rawValue)
+        try await marketStore.setMeta(.recoveryPolicy, value: RecoveryPolicy.oneStepRecovery.rawValue)
+        try await marketStore.setMeta(.minPayoutRatio, value: "0.820")
+        try await marketStore.setMeta(.historyTargetBars, value: "300")
+        try await marketStore.setMeta(.audioEnabled, value: "1")
+        try await marketStore.setMeta(.hapticsEnabled, value: "0")
+        try await marketStore.setMeta(.hudDockPosition, value: HUDDockPosition.bottom.rawValue)
+
+        let loadedTheme = try await marketStore.getMeta(.selectedThemeID)
+        let loadedPolicy = try await marketStore.getMeta(.recoveryPolicy)
+        let loadedPayout = try await marketStore.getMeta(.minPayoutRatio)
+        let loadedBars = try await marketStore.getMeta(.historyTargetBars)
+        let loadedAudio = try await marketStore.getMeta(.audioEnabled)
+        let loadedHaptics = try await marketStore.getMeta(.hapticsEnabled)
+        let loadedDock = try await marketStore.getMeta(.hudDockPosition)
+
+        XCTAssertEqual(loadedTheme, KairOSThemeID.pureStealthOLED.rawValue)
+        XCTAssertEqual(loadedPolicy, RecoveryPolicy.oneStepRecovery.rawValue)
+        XCTAssertEqual(loadedPayout, "0.820")
+        XCTAssertEqual(loadedBars, "300")
+        XCTAssertEqual(loadedAudio, "1")
+        XCTAssertEqual(loadedHaptics, "0")
+        XCTAssertEqual(loadedDock, HUDDockPosition.bottom.rawValue)
+
+        let manager = await MainActor.run { KairOSThemeManager() }
+        await manager.loadPersistedTheme(from: marketStore)
+        let appliedTheme = await MainActor.run { manager.selectedThemeID }
+        XCTAssertEqual(appliedTheme, .pureStealthOLED)
+    }
+
+    func testSynthesizedAudioEngineGeneratesValid16Bit44100HzWAVForAllFiveCues() {
+        XCTAssertEqual(AudioCue.allCases.count, 5)
+        for cue in AudioCue.allCases {
+            let wav = SynthesizedAudioEngine.synthesizeWAV(for: cue)
+            XCTAssertGreaterThan(wav.count, 44, "WAV payload for \(cue.rawValue) must exceed 44-byte header")
+
+            // Verify RIFF / WAVE / fmt / data header tags
+            XCTAssertEqual(String(data: wav[0..<4], encoding: .ascii), "RIFF")
+            XCTAssertEqual(String(data: wav[8..<12], encoding: .ascii), "WAVE")
+            XCTAssertEqual(String(data: wav[12..<16], encoding: .ascii), "fmt ")
+            XCTAssertEqual(String(data: wav[36..<40], encoding: .ascii), "data")
+
+            // Verify PCM format = 1, channels = 1, sampleRate = 44100, bitsPerSample = 16
+            let audioFormat = UInt16(wav[20]) | (UInt16(wav[21]) << 8)
+            let channels = UInt16(wav[22]) | (UInt16(wav[23]) << 8)
+            let sampleRate = UInt32(wav[24])
+                | (UInt32(wav[25]) << 8)
+                | (UInt32(wav[26]) << 16)
+                | (UInt32(wav[27]) << 24)
+            let bitsPerSample = UInt16(wav[34]) | (UInt16(wav[35]) << 8)
+            let dataBytes = UInt32(wav[40])
+                | (UInt32(wav[41]) << 8)
+                | (UInt32(wav[42]) << 16)
+                | (UInt32(wav[43]) << 24)
+
+            XCTAssertEqual(audioFormat, 1)
+            XCTAssertEqual(channels, 1)
+            XCTAssertEqual(sampleRate, 44_100)
+            XCTAssertEqual(bitsPerSample, 16)
+            XCTAssertEqual(Int(dataBytes), wav.count - 44)
+
+            // Verify non-silent waveform and peak gain <= 0.35 (<= 11_470 out of 32_767)
+            var maxAbsSample: Int = 0
+            var idx = 44
+            while idx + 1 < wav.count {
+                let raw = Int16(bitPattern: UInt16(wav[idx]) | (UInt16(wav[idx + 1]) << 8))
+                let mag = abs(Int(raw))
+                if mag > maxAbsSample { maxAbsSample = mag }
+                idx += 2
+            }
+            XCTAssertGreaterThan(maxAbsSample, 100, "Cue \(cue.rawValue) should contain audible PCM samples")
+            XCTAssertLessThanOrEqual(maxAbsSample, 11_500, "Cue \(cue.rawValue) exceeded 0.35 peak gain cap")
+        }
+    }
+
     // MARK: - Test Fixture Helper
 
     private func makeCandidate(

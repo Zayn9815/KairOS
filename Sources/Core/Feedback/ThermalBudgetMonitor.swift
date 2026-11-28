@@ -6,6 +6,7 @@ public struct ThermalPolicy: Sendable, Equatable {
     public let maxActivePairsCap: Int
     public let allowSparklines: Bool
     public let allowLiquidGlass: Bool
+    public let allowAnimations: Bool
     public let allowCurrentCandle: Bool
     public let allowPiP: Bool
     public let pipCountdownHz: Int
@@ -20,6 +21,7 @@ public struct ThermalPolicy: Sendable, Equatable {
                 maxActivePairsCap: 5,
                 allowSparklines: true,
                 allowLiquidGlass: true,
+                allowAnimations: true,
                 allowCurrentCandle: true,
                 allowPiP: true,
                 pipCountdownHz: 1,
@@ -32,6 +34,7 @@ public struct ThermalPolicy: Sendable, Equatable {
                 maxActivePairsCap: 3,
                 allowSparklines: false,
                 allowLiquidGlass: true,
+                allowAnimations: true,
                 allowCurrentCandle: true,
                 allowPiP: true,
                 pipCountdownHz: 1,
@@ -44,6 +47,7 @@ public struct ThermalPolicy: Sendable, Equatable {
                 maxActivePairsCap: 2,
                 allowSparklines: false,
                 allowLiquidGlass: false,
+                allowAnimations: false,
                 allowCurrentCandle: false,
                 allowPiP: true,
                 pipCountdownHz: 0,
@@ -56,6 +60,7 @@ public struct ThermalPolicy: Sendable, Equatable {
                 maxActivePairsCap: 1,
                 allowSparklines: false,
                 allowLiquidGlass: false,
+                allowAnimations: false,
                 allowCurrentCandle: false,
                 allowPiP: false,
                 pipCountdownHz: 0,
@@ -77,7 +82,7 @@ public struct ThermalPolicy: Sendable, Equatable {
 @Observable
 public final class ThermalBudgetMonitor {
     public private(set) var policy: ThermalPolicy
-    private var observer: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var observer: (any NSObjectProtocol)?
 
     public init(initialState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState) {
         self.policy = ThermalPolicy.forState(initialState)
@@ -92,11 +97,30 @@ public final class ThermalBudgetMonitor {
         }
     }
 
+    deinit {
+        if let token = observer {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    public func stop() {
+        if let token = observer {
+            NotificationCenter.default.removeObserver(token)
+            observer = nil
+        }
+    }
+
     public func refresh() {
-        self.policy = ThermalPolicy.forState(ProcessInfo.processInfo.thermalState)
+        let next = ThermalPolicy.forState(ProcessInfo.processInfo.thermalState)
+        if self.policy != next {
+            self.policy = next
+        }
     }
 
     public func applySimulatedState(_ state: ProcessInfo.ThermalState) {
-        self.policy = ThermalPolicy.forState(state)
+        let next = ThermalPolicy.forState(state)
+        if self.policy != next {
+            self.policy = next
+        }
     }
 }

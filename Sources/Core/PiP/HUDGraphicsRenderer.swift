@@ -9,7 +9,11 @@ public enum HUDGraphicsRenderer {
     public static let width = 480
     public static let height = 270
 
-    public static func render(model: HUDRenderModel, into pixelBuffer: CVPixelBuffer) {
+    public static func render(
+        model: HUDRenderModel,
+        palette: KairOSPalette = .liquidObsidian,
+        into pixelBuffer: CVPixelBuffer
+    ) {
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
 
@@ -36,18 +40,23 @@ public enum HUDGraphicsRenderer {
 
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
 
-        // 1. Deep Sapphire Gradient Background
-        let bgColors = [
-            UIColor(red: 5 / 255, green: 15 / 255, blue: 32 / 255, alpha: 1).cgColor,
-            UIColor(red: 11 / 255, green: 34 / 255, blue: 66 / 255, alpha: 1).cgColor,
-            UIColor(red: 14 / 255, green: 51 / 255, blue: 86 / 255, alpha: 1).cgColor,
-        ] as CFArray
-        if let grad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0, 0.55, 1]) {
-            ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: CGFloat(height)), options: [])
+        // 1. Active-Theme Gradient Background (or solid black for Pure Stealth OLED)
+        if palette.usesBlur {
+            let bgColors = [
+                palette.canvasTop.cgColor,
+                palette.canvasMid.cgColor,
+                palette.canvasBottom.cgColor,
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0, 0.55, 1]) {
+                ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: CGFloat(height)), options: [])
+            }
+        } else {
+            ctx.setFillColor(palette.flatThermalCanvas.cgColor)
+            ctx.fill(bounds)
         }
 
-        // 2. Semantic Accent Color & Border (Dashed Amber for Demo, Solid Mint/Crimson for Real)
-        let (stateTitle, accentColor, subtitleText, showIntrabarWarning) = describeState(model: model)
+        // 2. Semantic Accent Color & Border (Dashed Amber for Demo, Solid Bullish/Bearish for Real)
+        let (stateTitle, accentColor, subtitleText, showIntrabarWarning) = describeState(model: model, palette: palette)
 
         let insetRect = bounds.insetBy(dx: 8, dy: 8)
         let borderPath = UIBezierPath(roundedRect: insetRect, cornerRadius: 18).cgPath
@@ -56,7 +65,7 @@ public enum HUDGraphicsRenderer {
         ctx.setLineWidth(model.accountIsDemo ? 3.0 : 2.5)
         if model.accountIsDemo {
             ctx.setLineDash(phase: 0, lengths: [10, 6])
-            ctx.setStrokeColor(UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 0.95).cgColor)
+            ctx.setStrokeColor(palette.warning.uiColor.withAlphaComponent(0.95).cgColor)
         } else {
             ctx.setStrokeColor(accentColor.withAlphaComponent(0.85).cgColor)
         }
@@ -71,13 +80,13 @@ public enum HUDGraphicsRenderer {
             "KAIROS",
             at: CGPoint(x: 24, y: 20),
             font: .systemFont(ofSize: 18, weight: .bold),
-            color: UIColor(red: 41 / 255, green: 214 / 255, blue: 1.0, alpha: 1)
+            color: palette.accent.uiColor
         )
 
         // Live / Stale connection dot
         let dotColor: UIColor = model.connectionIsLive
-            ? UIColor(red: 30 / 255, green: 245 / 255, blue: 168 / 255, alpha: 1)
-            : UIColor(red: 1.0, green: 77 / 255, blue: 94 / 255, alpha: 1)
+            ? palette.bullish.uiColor
+            : palette.bearish.uiColor
         ctx.setFillColor(dotColor.cgColor)
         ctx.fillEllipse(in: CGRect(x: 112, y: 26, width: 10, height: 10))
 
@@ -86,22 +95,20 @@ public enum HUDGraphicsRenderer {
             modeTag,
             at: CGPoint(x: 130, y: 22),
             font: .monospacedSystemFont(ofSize: 14, weight: .bold),
-            color: model.accountIsDemo
-                ? UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 1)
-                : UIColor(red: 30 / 255, green: 245 / 255, blue: 168 / 255, alpha: 1)
+            color: model.accountIsDemo ? palette.warning.uiColor : palette.bullish.uiColor
         )
 
         drawText(
             model.scanningSummaryLabel,
             at: CGPoint(x: 24, y: 50),
             font: .systemFont(ofSize: 16, weight: .semibold),
-            color: UIColor(red: 244 / 255, green: 249 / 255, blue: 1.0, alpha: 0.95)
+            color: palette.textPrimary.uiColor.withAlphaComponent(0.95)
         )
 
         // 4. Center Hero State Pill
         let pillRect = CGRect(x: 24, y: 88, width: 432, height: 92)
         let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: 16)
-        accentColor.withAlphaComponent(0.22).setFill()
+        accentColor.withAlphaComponent(0.20).setFill()
         pillPath.fill()
         accentColor.withAlphaComponent(0.85).setStroke()
         pillPath.lineWidth = 2.0
@@ -120,7 +127,7 @@ public enum HUDGraphicsRenderer {
                 countStr,
                 at: CGPoint(x: 356, y: 102),
                 font: .monospacedDigitSystemFont(ofSize: 34, weight: .heavy),
-                color: .white
+                color: palette.textPrimary.uiColor
             )
         }
 
@@ -128,25 +135,25 @@ public enum HUDGraphicsRenderer {
             subtitleText,
             at: CGPoint(x: 40, y: 148),
             font: .monospacedSystemFont(ofSize: 14, weight: .semibold),
-            color: UIColor(red: 244 / 255, green: 249 / 255, blue: 1.0, alpha: 0.92)
+            color: palette.textPrimary.uiColor.withAlphaComponent(0.92)
         )
 
         // 5. Bottom Status Strip: Intrabar Repaint Warning / Expiry Drift / Health
         var footer = "Passive Sniffer • Non-Auto-Trading"
-        var footerColor = UIColor(red: 143 / 255, green: 179 / 255, blue: 212 / 255, alpha: 1)
+        var footerColor = palette.textSecondary.uiColor
 
         if showIntrabarWarning {
             footer = "⚠ Intrabar - can repaint"
-            footerColor = UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 1)
+            footerColor = palette.warning.uiColor
         } else if model.expiryMismatchWarning {
             footer = "⚠ UI Expiry Mismatch (>5s drift)"
-            footerColor = UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 1)
+            footerColor = palette.warning.uiColor
         } else if case .signalsDisabled(let reason) = model.healthState {
             footer = "SIGNALS BLOCKED: \(reason)"
-            footerColor = UIColor(red: 1.0, green: 77 / 255, blue: 94 / 255, alpha: 1)
+            footerColor = palette.bearish.uiColor
         } else if case .riskGuardBlind = model.healthState {
             footer = "ORDER TELEMETRY DEGRADED • HALF SIZE"
-            footerColor = UIColor(red: 1.0, green: 77 / 255, blue: 94 / 255, alpha: 1)
+            footerColor = palette.bearish.uiColor
         }
 
         drawText(
@@ -160,30 +167,31 @@ public enum HUDGraphicsRenderer {
             "Active: \(model.activeSymbol.isEmpty ? "—" : model.activeSymbol) • \(model.activeTickSource.rawValue)",
             at: CGPoint(x: 24, y: 230),
             font: .monospacedSystemFont(ofSize: 12, weight: .medium),
-            color: UIColor(red: 143 / 255, green: 179 / 255, blue: 212 / 255, alpha: 0.9)
+            color: palette.textSecondary.uiColor.withAlphaComponent(0.9)
         )
     }
 
     private static func describeState(
-        model: HUDRenderModel
+        model: HUDRenderModel,
+        palette: KairOSPalette
     ) -> (title: String, accent: UIColor, subtitle: String, intrabar: Bool) {
-        let mint = UIColor(red: 30 / 255, green: 245 / 255, blue: 168 / 255, alpha: 1)
-        let cyan = UIColor(red: 41 / 255, green: 214 / 255, blue: 1.0, alpha: 1)
-        let crimson = UIColor(red: 1.0, green: 77 / 255, blue: 94 / 255, alpha: 1)
-        let amber = UIColor(red: 1.0, green: 176 / 255, blue: 32 / 255, alpha: 1)
+        let bullish = palette.bullish.uiColor
+        let accent = palette.accent.uiColor
+        let bearish = palette.bearish.uiColor
+        let warning = palette.warning.uiColor
 
         switch model.armingState {
         case .lockedSignal(let sig):
             let dir = sig.direction == .call ? "CALL ▲" : "PUT ▼"
             let col: UIColor = sig.safeMargin.isTerminal
-                ? amber
-                : (sig.direction == .call ? mint : crimson)
+                ? warning
+                : (sig.direction == .call ? bullish : bearish)
             let payout = Int((sig.payoutDecimal * 100.0).rounded())
             let sub = "\(sig.displayName) • \(sig.expiryHorizon.displayLabel) • \(sig.tier.displayLabel) \(sig.confluencePct)% • \(payout)%"
             return (dir, col, sub, sig.entryMode == .currentCandle)
         case .confirmed(let signal, _):
             let dir = signal.direction == .call ? "CALL ▲" : "PUT ▼"
-            let col = signal.direction == .call ? mint : crimson
+            let col = signal.direction == .call ? bullish : bearish
             let payout = Int((signal.payoutDecimal * 100.0).rounded())
             let ev = String(format: "%+.1f%%", signal.expectedValue * 100.0)
             return (
@@ -196,30 +204,30 @@ public enum HUDGraphicsRenderer {
             let dir = candidate.direction == .call ? "ARM CALL" : "ARM PUT"
             return (
                 dir,
-                amber,
+                warning,
                 "\(candidate.displayName) • \(candidate.bucket.expiryHorizon.displayLabel) • Q:\(Int(candidate.setupQualityScore))",
                 candidate.requiresIntrabarWarning
             )
         case .loadingHistory(let loaded, let target):
-            return ("LOADING", cyan, "Chart history \(loaded)/\(target) bars", false)
+            return ("LOADING", accent, "Chart history \(loaded)/\(target) bars", false)
         case .autoScrolling(let attempt):
-            return ("SCROLLING", cyan, "Auto-loading chart history (burst \(attempt))", false)
+            return ("SCROLLING", accent, "Auto-loading chart history (burst \(attempt))", false)
         case .manualScrollRequired(let loaded, let target):
-            return ("SCROLL", amber, "Drag chart left (\(loaded)/\(target) bars)", false)
+            return ("SCROLL", warning, "Drag chart left (\(loaded)/\(target) bars)", false)
         case .scanningPhase(let phase):
-            return ("SCANNING", cyan, phase.displayLabel, false)
+            return ("SCANNING", accent, phase.displayLabel, false)
         case .noSignalFound(let reason):
-            return ("NO SIGNAL", cyan, String(reason.displayLabel.prefix(46)), false)
+            return ("NO SIGNAL", accent, String(reason.displayLabel.prefix(46)), false)
         case .blocked(let reason):
-            return ("BLOCKED", crimson, String(reason.displayLabel.prefix(46)), false)
+            return ("BLOCKED", bearish, String(reason.displayLabel.prefix(46)), false)
         case .disciplineTelemetryOnly(let reason):
-            return ("DISCIPLINE", cyan, String(reason.prefix(46)), false)
+            return ("DISCIPLINE", accent, String(reason.prefix(46)), false)
         case .aborted(let symbol, let reason):
-            return ("SKIPPED", amber, "\(symbol): \(reason)", false)
+            return ("SKIPPED", warning, "\(symbol): \(reason)", false)
         case .idle:
-            return ("READY", cyan, "Open any chart or tap Scan", false)
+            return ("READY", accent, "Open any chart or tap Scan", false)
         case .scanning:
-            return ("SCANNING", cyan, "Waiting for calibrated regime setup", false)
+            return ("SCANNING", accent, "Waiting for calibrated regime setup", false)
         }
     }
 

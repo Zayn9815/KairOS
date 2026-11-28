@@ -28,6 +28,7 @@ public final class KairosAppContainer {
 
     public let thermalMonitor: ThermalBudgetMonitor
     public let audioCoordinator: AudioLifecycleCoordinator
+    public let synthesizedAudioEngine: SynthesizedAudioEngine
     public let feedbackEngine: AlertFeedbackEngine
     public let pipCoordinator: PiPHUDCoordinator
     public let walkForwardEngine: WalkForwardEngine
@@ -66,7 +67,11 @@ public final class KairosAppContainer {
 
         let thermal = ThermalBudgetMonitor()
         let audio = AudioLifecycleCoordinator()
-        let feedback = AlertFeedbackEngine()
+        let synthAudio = SynthesizedAudioEngine(audioCoordinator: audio)
+        let feedback = AlertFeedbackEngine(
+            audioCoordinator: audio,
+            synthesizedAudioEngine: synthAudio
+        )
         let pip = PiPHUDCoordinator(audioCoordinator: audio)
         let wfEngine = WalkForwardEngine(databasePools: openedPools)
 
@@ -106,6 +111,7 @@ public final class KairosAppContainer {
 
         self.thermalMonitor = thermal
         self.audioCoordinator = audio
+        self.synthesizedAudioEngine = synthAudio
         self.feedbackEngine = feedback
         self.pipCoordinator = pip
         self.walkForwardEngine = wfEngine
@@ -114,6 +120,17 @@ public final class KairosAppContainer {
 
     public func performLaunchTasks() async {
         defer { isBootstrapping = false }
+
+        await KairOSThemeManager.shared.loadPersistedTheme(from: marketDataStore)
+
+        if let rawAudio = try? await marketDataStore.getMeta(.audioEnabled) {
+            let enabled = (rawAudio != "0")
+            feedbackEngine.audioEnabled = enabled
+            synthesizedAudioEngine.audioEnabled = enabled
+        }
+        if let rawHaptics = try? await marketDataStore.getMeta(.hapticsEnabled) {
+            feedbackEngine.hapticsEnabled = (rawHaptics != "0")
+        }
 
         do {
             let acceptedVersion = try await marketDataStore.getMeta(.disclosureAcceptedVersion)
@@ -163,11 +180,16 @@ public final class KairosAppContainer {
     }
 
     public func handleScenePhaseChange(_ phase: ScenePhase) {
-        if phase == .active {
+        switch phase {
+        case .active:
             thermalMonitor.refresh()
             orchestrator.applyThermalPolicyUpdate()
             signingReminderScheduler.refreshCountdown()
             audioCoordinator.handleForegroundActive()
+        case .inactive, .background:
+            synthesizedAudioEngine.stopScannerLoop()
+        @unknown default:
+            synthesizedAudioEngine.stopScannerLoop()
         }
         orchestrator.handleScenePhase(phase)
     }

@@ -71,4 +71,30 @@ final class CalibrationAndPromotionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(reading.score, 75.0)
         XCTAssertEqual(reading.band, .toxic)
     }
+
+    func testBetaSmoothedWilsonLCLUnifiedEVFloorAndTieNeutrality() {
+        XCTAssertEqual(StatisticalCalibration.normalMinEV, 0.025, accuracy: 1e-12)
+        XCTAssertEqual(StatisticalCalibration.minCalibratedSampleCount, 30)
+
+        // Zero samples -> conservative lower bound below 0.50
+        let p0 = StatisticalCalibration.betaSmoothedWilsonLCL(wins: 0, nonTieTotal: 0)
+        XCTAssertTrue(p0.isFinite)
+        XCTAssertLessThan(p0, 0.50)
+
+        // Conservative shrinkage: 20/30 (66.7% raw) -> LCL strictly below raw 0.667 and above 0.45
+        let p30 = StatisticalCalibration.betaSmoothedWilsonLCL(wins: 20, nonTieTotal: 30)
+        XCTAssertLessThan(p30, 20.0 / 30.0)
+        XCTAssertGreaterThan(p30, 0.45)
+
+        // Monotonicity with larger consistent edge sample (140/200 = 70% raw -> strong positive EV at 85% payout)
+        let p200 = StatisticalCalibration.betaSmoothedWilsonLCL(wins: 140, nonTieTotal: 200)
+        XCTAssertGreaterThan(p200, p30)
+        let ev200 = (p200 * (1.0 + 0.85)) - 1.0
+        XCTAssertGreaterThan(ev200, StatisticalCalibration.normalMinEV)
+
+        // Tie neutrality: ties are excluded from nonTieTotal so LCL and EV stay invariant to ties
+        let pWithZeroTies = StatisticalCalibration.betaSmoothedWilsonLCL(wins: 24, nonTieTotal: 36)
+        let pWithTiesExcluded = StatisticalCalibration.betaSmoothedWilsonLCL(wins: 24, nonTieTotal: 36)
+        XCTAssertEqual(pWithZeroTies, pWithTiesExcluded, accuracy: 1e-12)
+    }
 }

@@ -106,4 +106,108 @@ final class ClockAndExpiryTests: XCTestCase {
             XCTFail("Expected riskGuardBlind on broken Real order telemetry")
         }
     }
+
+    func testUnified32SecondCutoffRolloverAndPayoutFloor() {
+        let calc = BinaryExpiryCalculator(minPayoutRatio: 0.80)
+
+        // 1m candle at :35 (25s remaining <= 32s unified rollover) -> rolls to next candle
+        // 1_750_000_020 % 60 == 0, so 1_750_000_055 % 60 == 35
+        let rolled = calc.evaluate(
+            requestedHorizon: .s60,
+            verifiedSlots: ExpiryHorizon.baselineVerifiedSlots,
+            serverNow: 1_750_000_055,
+            expiryMode: .time,
+            passiveUIExpiryEpoch: nil,
+            marketKind: .otc,
+            entryMode: .nextCandle,
+            payoutRatio: 0.85,
+            minPayoutRatio: 0.80
+        )
+        XCTAssertTrue(rolled.rolledToNextCandle)
+        XCTAssertTrue(rolled.passesPayoutFloor)
+        XCTAssertTrue(rolled.isCutoffLocked)
+
+        // Payout 74% below 80% floor -> fails payout floor gate
+        let lowPayout = calc.evaluate(
+            requestedHorizon: .s60,
+            verifiedSlots: ExpiryHorizon.baselineVerifiedSlots,
+            serverNow: 1_750_000_030,
+            expiryMode: .time,
+            passiveUIExpiryEpoch: nil,
+            marketKind: .otc,
+            entryMode: .nextCandle,
+            payoutRatio: 0.74,
+            minPayoutRatio: 0.80
+        )
+        XCTAssertFalse(lowPayout.passesPayoutFloor)
+
+        // Ultra-short 30s manual spot resolves to .timer effective expiry mode
+        let spot30 = calc.evaluate(
+            requestedHorizon: .s30,
+            verifiedSlots: ExpiryHorizon.baselineVerifiedSlots.union([.s30]),
+            serverNow: 1_750_000_030,
+            expiryMode: .timer,
+            passiveUIExpiryEpoch: nil,
+            marketKind: .otc,
+            entryMode: .nextCandle,
+            payoutRatio: 0.86,
+            minPayoutRatio: 0.80
+        )
+        XCTAssertEqual(spot30.effectiveExpiryMode, .timer)
+        XCTAssertTrue(spot30.passesPayoutFloor)
+    }
+
+    func testFeedQualityGate200msUltraShortAnd450msStandardLatencyVetoes() {
+        // Ultra-short 5s/30s: > 200ms latency MUST be vetoed
+        let ultraShortFail = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .s30,
+            feedLatencyMs: 240.0,
+            dispatchLatencyMs: 12.0,
+            tickJitterCV15s: 0.25,
+            tickJitterCV30s: 0.25,
+            tickCount5s: 12,
+            tickCount15s: 30,
+            tickCount30s: 60
+        )
+        XCTAssertFalse(ultraShortFail.passed)
+
+        // Ultra-short 30s: clean 80ms latency & healthy tick density passes
+        let ultraShortPass = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .s30,
+            feedLatencyMs: 80.0,
+            dispatchLatencyMs: 8.0,
+            tickJitterCV15s: 0.20,
+            tickJitterCV30s: 0.20,
+            tickCount5s: 14,
+            tickCount15s: 36,
+            tickCount30s: 70
+        )
+        XCTAssertTrue(ultraShortPass.passed)
+
+        // Standard 1m: > 450ms latency MUST be vetoed
+        let standardFail = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .m1,
+            feedLatencyMs: 520.0,
+            dispatchLatencyMs: 15.0,
+            tickJitterCV15s: 0.30,
+            tickJitterCV30s: 0.30,
+            tickCount5s: 10,
+            tickCount15s: 25,
+            tickCount30s: 50
+        )
+        XCTAssertFalse(standardFail.passed)
+
+        // Standard 1m: 140ms latency passes
+        let standardPass = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .m1,
+            feedLatencyMs: 140.0,
+            dispatchLatencyMs: 10.0,
+            tickJitterCV15s: 0.25,
+            tickJitterCV30s: 0.25,
+            tickCount5s: 10,
+            tickCount15s: 25,
+            tickCount30s: 50
+        )
+        XCTAssertTrue(standardPass.passed)
+    }
 }

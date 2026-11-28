@@ -2,25 +2,62 @@ import AVFoundation
 import Foundation
 import Observation
 
-/// Crash-proof `AVAudioSession` & silent keepalive `AVAudioPlayer` coordinator strictly
-/// gated to Floating PiP mode.
+/// Sole `AVAudioSession` owner using priority refcounting (`pipArmed` vs. `isSynthAudioActive`)
+/// and an in-memory silent PCM WAV keepalive `AVAudioPlayer` (zero `AVAudioEngine`).
 ///
-/// Uses an in-memory 1-second silent PCM WAV `AVAudioPlayer` instead of `AVAudioEngine`
-/// so iOS / LiveContainer audio route changes never throw uncatchable Obj-C `NSException`s.
+/// Priority Rules:
+/// - `activateForSynthesizedCue()` NEVER downgrades `.playback` while `pipArmed == true`;
+///   it configures `.ambient + .mixWithOthers` only when `!pipArmed`.
+/// - `activateForPiP()` upgrades directly to `.playback` without calling `setActive(false)`.
+/// - Session deactivation runs only when `!pipArmed && !isSynthAudioActive` via a cancellable
+///   2.5s idle `Task` so rapid back-to-back cues avoid audio session thrashing.
 @MainActor
 @Observable
 public final class AudioLifecycleCoordinator {
     public private(set) var isSessionActive = false
+    public private(set) var isSynthAudioActive = false
     public private(set) var requiresManualPiPResume = false
     public private(set) var isSpeakerMutedForRouteDrop = false
     public private(set) var lastAudioError: String?
 
+    /// Invoked on `@MainActor` when iOS resets media services so `SynthesizedAudioEngine`
+    /// can discard and lazily rebuild its `AVAudioPlayer` instances.
+    public var onMediaServicesReset: (@MainActor () -> Void)?
+
     private var silentPlayer: AVAudioPlayer?
-    private var observers: [any NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [any NSObjectProtocol] = []
+    private nonisolated(unsafe) var idleDeactivationTask: Task<Void, Never>?
     private var pipArmed = false
     private var observersRegistered = false
 
     public init() {}
+
+    deinit {
+        idleDeactivationTask?.cancel()
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    public func stop() {
+        idleDeactivationTask?.cancel()
+        idleDeactivationTask = nil
+        pipArmed = false
+        isSynthAudioActive = false
+        requiresManualPiPResume = false
+        silentPlayer?.stop()
+        silentPlayer = nil
+        if isSessionActive {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            isSessionActive = false
+        }
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        observers.removeAll()
+        observersRegistered = false
+    }
 
     public func ensureObserversRegistered() {
         guard !observersRegistered else { return }
@@ -30,6 +67,8 @@ public final class AudioLifecycleCoordinator {
 
     public func activateForPiP() {
         ensureObserversRegistered()
+        idleDeactivationTask?.cancel()
+        idleDeactivationTask = nil
         pipArmed = true
         requiresManualPiPResume = false
         startSilentAudioSession()
@@ -38,20 +77,75 @@ public final class AudioLifecycleCoordinator {
     public func deactivateForForegroundOrPiPOff() {
         pipArmed = false
         requiresManualPiPResume = false
-        stopSilentAudioSession()
+        silentPlayer?.stop()
+        if !isSynthAudioActive {
+            deactivateSessionNow()
+        } else {
+            scheduleIdleDeactivation()
+        }
+    }
+
+    /// Activates the audio session for a synthesized PCM WAV cue without ever downgrading
+    /// an active PiP `.playback` session.
+    @discardableResult
+    public func activateForSynthesizedCue() -> Bool {
+        ensureObserversRegistered()
+        idleDeactivationTask?.cancel()
+        idleDeactivationTask = nil
+        isSynthAudioActive = true
+
+        if pipArmed {
+            if !isSessionActive {
+                startSilentAudioSession()
+            }
+            return isSessionActive
+        }
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            isSessionActive = true
+            lastAudioError = nil
+            return true
+        } catch {
+            lastAudioError = error.localizedDescription
+            CrashAndErrorLogger.shared.log(.warning, category: "Audio", "Synthesized cue session activation failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Marks synthesized cue playback idle and schedules a cancellable 2.5s deactivation grace period.
+    public func deactivateSynthesizedCueAfterIdle(graceSeconds: TimeInterval = 2.5) {
+        isSynthAudioActive = false
+        guard !pipArmed else { return }
+        scheduleIdleDeactivation(graceSeconds: graceSeconds)
     }
 
     public func handleForegroundActive() {
         if pipArmed && !isSessionActive {
             startSilentAudioSession()
-        } else if !pipArmed && isSessionActive {
-            stopSilentAudioSession()
+        } else if !pipArmed && !isSynthAudioActive && isSessionActive {
+            deactivateSessionNow()
+        }
+    }
+
+    private func scheduleIdleDeactivation(graceSeconds: TimeInterval = 2.5) {
+        idleDeactivationTask?.cancel()
+        let clampedNs = UInt64(max(0.1, graceSeconds) * 1_000_000_000)
+        idleDeactivationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: clampedNs)
+            guard !Task.isCancelled, let self else { return }
+            if !self.pipArmed && !self.isSynthAudioActive && self.isSessionActive {
+                self.deactivateSessionNow()
+            }
         }
     }
 
     private func startSilentAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
+            // Upgrade directly to .playback without calling setActive(false)
             try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
             try session.setActive(true)
 
@@ -75,7 +169,9 @@ public final class AudioLifecycleCoordinator {
         }
     }
 
-    private func stopSilentAudioSession() {
+    private func deactivateSessionNow() {
+        idleDeactivationTask?.cancel()
+        idleDeactivationTask = nil
         silentPlayer?.stop()
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
@@ -107,9 +203,12 @@ public final class AudioLifecycleCoordinator {
         observers.append(
             nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.silentPlayer = nil
-                    if self?.pipArmed == true {
-                        self?.startSilentAudioSession()
+                    guard let self else { return }
+                    self.silentPlayer = nil
+                    self.isSessionActive = false
+                    self.onMediaServicesReset?()
+                    if self.pipArmed {
+                        self.startSilentAudioSession()
                     }
                 }
             }
@@ -121,6 +220,7 @@ public final class AudioLifecycleCoordinator {
         switch type {
         case .began:
             silentPlayer?.pause()
+            isSynthAudioActive = false
             isSessionActive = false
         case .ended:
             guard pipArmed else { return }

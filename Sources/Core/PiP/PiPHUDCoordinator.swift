@@ -29,9 +29,10 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
     private var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var contentSource: AVPictureInPictureController.ContentSource?
-    private var possibleObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var possibleObservation: NSKeyValueObservation?
     private var pixelBufferPool: CVPixelBufferPool?
-    private var heartbeatTimer: Timer?
+    private nonisolated(unsafe) var heartbeatTask: Task<Void, Never>?
+    private nonisolated(unsafe) var primeTask: Task<Void, Never>?
     private var currentModel: HUDRenderModel?
     private var currentThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     private let audioCoordinator: AudioLifecycleCoordinator
@@ -40,6 +41,22 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
     public init(audioCoordinator: AudioLifecycleCoordinator) {
         self.audioCoordinator = audioCoordinator
         super.init()
+    }
+
+    deinit {
+        primeTask?.cancel()
+        heartbeatTask?.cancel()
+        possibleObservation?.invalidate()
+    }
+
+    public func stop() {
+        primeTask?.cancel()
+        primeTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        possibleObservation?.invalidate()
+        possibleObservation = nil
+        stopPiPWithoutDestroyingLayer()
     }
 
     /// Called strictly from `UIViewRepresentable.makeUIView` once UIKit mounts the hidden host view.
@@ -97,6 +114,8 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             return
         }
 
+        primeTask?.cancel()
+        primeTask = nil
         audioCoordinator.activateForPiP()
 
         guard ensurePiPPipelineAttachedOnWindow() else {
@@ -128,9 +147,9 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             CrashAndErrorLogger.shared.log(.info, category: "PiP", "startPictureInPicture() invoked")
         } else {
             statusMessage = "Priming PiP stream..."
-            Task { @MainActor [weak self] in
+            primeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 450_000_000)
-                guard let self, let ctrl = self.pipController else { return }
+                guard !Task.isCancelled, let self, let ctrl = self.pipController else { return }
                 self.enqueueFrame(for: self.currentModel ?? Self.defaultStandbyModel())
                 if ctrl.isPictureInPicturePossible && !ctrl.isPictureInPictureActive {
                     ctrl.startPictureInPicture()
@@ -146,11 +165,13 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
     }
 
     public func stopPiPWithoutDestroyingLayer() {
+        primeTask?.cancel()
+        primeTask = nil
         if let controller = pipController, controller.isPictureInPictureActive {
             controller.stopPictureInPicture()
         }
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         isPiPActive = false
         audioCoordinator.deactivateForForegroundOrPiPOff()
         statusMessage = "PiP Standby"
@@ -160,7 +181,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         self.currentModel = model
         if isPiPActive || (pipController?.isPictureInPictureActive ?? false) {
             enqueueFrame(for: model)
-            reschedulePumpTimer()
+            reschedulePumpTask()
         }
     }
 
@@ -170,7 +191,7 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             stopPiPWithoutDestroyingLayer()
             statusMessage = "PiP halted (Thermal Critical)"
         } else if isPiPActive {
-            reschedulePumpTimer()
+            reschedulePumpTask()
         }
     }
 
@@ -213,23 +234,30 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         self.pipController = controller
     }
 
-    private func reschedulePumpTimer() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
+    private func reschedulePumpTask() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         guard isPiPActive else { return }
 
         let hasActiveCountdown: Bool = {
             guard let model = currentModel else { return false }
-            if case .arming = model.armingState { return true }
-            if case .confirmed = model.armingState { return true }
-            return false
+            switch model.armingState {
+            case .arming, .confirmed, .lockedSignal:
+                return true
+            default:
+                return false
+            }
         }()
 
-        let interval: TimeInterval = (currentThermalState == .serious) ? 20.0 : (hasActiveCountdown ? 1.0 : 20.0)
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let model = self.currentModel else { return }
-                self.enqueueFrame(for: model)
+        let intervalSec: TimeInterval = (currentThermalState == .serious) ? 20.0 : (hasActiveCountdown ? 1.0 : 20.0)
+        let intervalNs = UInt64(intervalSec * 1_000_000_000)
+        heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled, let self, self.isPiPActive else { break }
+                if let model = self.currentModel {
+                    self.enqueueFrame(for: model)
+                }
             }
         }
     }
@@ -243,7 +271,8 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             return
         }
 
-        HUDGraphicsRenderer.render(model: model, into: pixelBuffer)
+        let palette = KairOSThemeManager.shared.currentPalette
+        HUDGraphicsRenderer.render(model: model, palette: palette, into: pixelBuffer)
 
         var formatDesc: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(
@@ -341,7 +370,7 @@ extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPi
             if let model = self?.currentModel {
                 self?.enqueueFrame(for: model)
             }
-            self?.reschedulePumpTimer()
+            self?.reschedulePumpTask()
         }
     }
 
@@ -351,6 +380,8 @@ extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPi
     ) {
         let msg = error.localizedDescription
         Task { @MainActor [weak self] in
+            self?.primeTask?.cancel()
+            self?.primeTask = nil
             self?.isPiPActive = false
             self?.statusMessage = "PiP failed: \(msg)"
             self?.audioCoordinator.deactivateForForegroundOrPiPOff()
@@ -362,9 +393,11 @@ extension PiPHUDCoordinator: AVPictureInPictureControllerDelegate, AVPictureInPi
         _ pictureInPictureController: AVPictureInPictureController
     ) {
         Task { @MainActor [weak self] in
+            self?.primeTask?.cancel()
+            self?.primeTask = nil
             self?.isPiPActive = false
-            self?.heartbeatTimer?.invalidate()
-            self?.heartbeatTimer = nil
+            self?.heartbeatTask?.cancel()
+            self?.heartbeatTask = nil
             self?.audioCoordinator.deactivateForForegroundOrPiPOff()
             self?.statusMessage = "PiP Standby"
             CrashAndErrorLogger.shared.log(.info, category: "PiP", "PiP stopped cleanly")

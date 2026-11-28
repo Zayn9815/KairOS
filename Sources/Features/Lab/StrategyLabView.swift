@@ -331,7 +331,7 @@ public struct StrategyLabView: View {
         }
     }
 
-    private func metricRow(_ label: String, _ value: String, valueColor: Color = ArcticGlassTheme.textPrimary) -> some View {
+    private func metricRow(_ label: String, _ value: String, valueColor: Color? = nil) -> some View {
         HStack {
             Text(label)
                 .font(.system(size: 12))
@@ -340,7 +340,7 @@ public struct StrategyLabView: View {
             Text(value)
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(valueColor)
+                .foregroundStyle(valueColor ?? ArcticGlassTheme.textPrimary)
         }
     }
 

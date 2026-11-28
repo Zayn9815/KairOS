@@ -25,13 +25,13 @@ public enum KairosTab: String, CaseIterable, Identifiable {
 /// - Single persistent Quotex `WKWebView` mounted behind all tabs (`SplitDeckView`) with strict
 ///   tick-update isolation to prevent UIKit `UpdateCycle` crashes inside LiveContainer.
 /// - 1-tap Crash & Error Log viewer banner whenever a previous crash report was captured.
+@MainActor
 public struct AppNavigationRoot: View {
     @Bindable public var container: KairosAppContainer
 
     @State private var selectedTab: KairosTab = .deck
-    @State private var showSettings = false
-    @State private var showProtocolInspector = false
-    @State private var showCrashLogs = false
+    @State private var activeDrawer: ActiveHUDDrawer?
+    @State private var pendingDrawer: ActiveHUDDrawer?
 
     private var crashLogger: CrashAndErrorLogger { CrashAndErrorLogger.shared }
 
@@ -62,22 +62,60 @@ public struct AppNavigationRoot: View {
                 mainWorkspace
             }
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(item: $activeDrawer, onDismiss: {
+            if let next = pendingDrawer {
+                pendingDrawer = nil
+                activeDrawer = next
+            }
+        }) { drawer in
+            drawerContent(for: drawer)
+                .presentationDetents([.medium, .large])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func openDrawer(_ drawer: ActiveHUDDrawer) {
+        if activeDrawer == nil {
+            activeDrawer = drawer
+        } else if activeDrawer != drawer {
+            pendingDrawer = drawer
+            activeDrawer = nil
+        }
+    }
+
+    @ViewBuilder
+    private func drawerContent(for drawer: ActiveHUDDrawer) -> some View {
+        switch drawer {
+        case .confluenceBreakdown:
+            ConfluenceMathDrawerView(
+                orchestrator: container.orchestrator,
+                thermalState: container.thermalMonitor.policy.state,
+                onResetSignal: {
+                    Task { await container.orchestrator.resetLockedSignal() }
+                },
+                onTriggerManualScan: {
+                    Task { await container.orchestrator.triggerManualScan() }
+                }
+            )
+        case .radarAndAuditLog:
+            RadarAndAuditDrawerView(
+                container: container,
+                onSelectTab: { tab in
+                    selectedTab = tab
+                }
+            )
+        case .settings:
             SettingsView(
                 container: container,
                 onOpenInspector: {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        showProtocolInspector = true
-                    }
+                    openDrawer(.protocolInspector)
                 },
                 onOpenCrashLogs: {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        showCrashLogs = true
-                    }
+                    openDrawer(.crashLogs)
                 }
             )
-        }
-        .sheet(isPresented: $showProtocolInspector) {
+        case .protocolInspector:
             ProtocolInspectorDrawer(
                 protocolConfigStore: container.protocolConfigStore,
                 marketDataStore: container.marketDataStore,
@@ -86,8 +124,7 @@ public struct AppNavigationRoot: View {
                 container.applyUpdatedProtocolConfig(updated)
                 Task { await container.orchestrator.reloadConfig(updated) }
             }
-        }
-        .sheet(isPresented: $showCrashLogs) {
+        case .crashLogs:
             CrashLogViewerView(thermalState: container.thermalMonitor.policy.state)
         }
     }
@@ -105,10 +142,10 @@ public struct AppNavigationRoot: View {
                         orchestrator: container.orchestrator,
                         bridgeController: container.bridgeController,
                         pipCoordinator: container.pipCoordinator,
-                        thermalState: container.thermalMonitor.policy.state,
-                        onOpenInspector: { showProtocolInspector = true },
-                        onOpenSettings: { showSettings = true },
-                        onOpenLogs: { showCrashLogs = true }
+                        marketDataStore: container.marketDataStore,
+                        thermalPolicy: container.thermalMonitor.policy,
+                        onOpenDrawer: { drawer in openDrawer(drawer) },
+                        onSelectTab: { tab in selectedTab = tab }
                     )
                     .opacity(selectedTab == .deck ? 1.0 : 0.0)
                     .allowsHitTesting(selectedTab == .deck)
@@ -152,7 +189,9 @@ public struct AppNavigationRoot: View {
                     }
                 }
 
-                frostedBottomDock
+                if selectedTab != .deck {
+                    frostedBottomDock
+                }
             }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -169,10 +208,10 @@ public struct AppNavigationRoot: View {
                 .lineLimit(1)
             Spacer()
             Button("View Log") {
-                showCrashLogs = true
+                openDrawer(.crashLogs)
             }
             .font(.system(size: 11, weight: .bold))
-            .foregroundStyle(ArcticGlassTheme.canvasTop)
+            .foregroundStyle(ArcticGlassTheme.onAccentText)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(Capsule().fill(ArcticGlassTheme.crimsonPut))
@@ -198,7 +237,7 @@ public struct AppNavigationRoot: View {
             Spacer()
 
             Button {
-                showCrashLogs = true
+                openDrawer(.crashLogs)
             } label: {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 14, weight: .semibold))
@@ -215,7 +254,7 @@ public struct AppNavigationRoot: View {
             .accessibilityLabel("Crash and Error Logs")
 
             Button {
-                showProtocolInspector = true
+                openDrawer(.protocolInspector)
             } label: {
                 Image(systemName: "waveform.and.magnifyingglass")
                     .font(.system(size: 14, weight: .semibold))
@@ -228,7 +267,7 @@ public struct AppNavigationRoot: View {
             .accessibilityLabel("Protocol Inspector")
 
             Button {
-                showSettings = true
+                openDrawer(.settings)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "gearshape.fill")

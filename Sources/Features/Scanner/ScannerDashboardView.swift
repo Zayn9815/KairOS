@@ -87,7 +87,7 @@ public struct ScannerDashboardView: View {
             let diag = orchestrator.diagnosticsBySymbol[sym]
             SignalDiagnosticCardSheet(
                 diagnostics: diag,
-                readout: orchestrator.liveSignalReadout,
+                lockedSignal: orchestrator.lockedSignal,
                 signal: diag?.latestCandidate,
                 armingState: orchestrator.armingState,
                 riskState: orchestrator.riskState,
@@ -100,42 +100,61 @@ public struct ScannerDashboardView: View {
 
     // MARK: - Top Controls: Search, Live/OTC Filter & Focus/Watchlist Mode
 
+    private var scannerCalloutState: (badge: String, headline: String, subtitle: String, color: Color, isFilled: Bool) {
+        if let sig = orchestrator.lockedSignal, sig.symbol == orchestrator.activeChartSymbol {
+            let isCall = sig.direction == .call
+            return (
+                isCall ? "CALL ▲" : "PUT ▼",
+                "\(sig.displayName) • \(sig.confluencePct)% \(sig.tier.displayLabel)",
+                sig.isDemoWarmupUncalibrated
+                    ? "DEMO WARMUP (N=\(sig.sampleCount)/30) • \(sig.safeMargin.badgeLabel)"
+                    : String(format: "EV %+.1f%% • %@ • %@", sig.expectedValue * 100.0, sig.expiryHorizon.displayLabel, sig.safeMargin.badgeLabel),
+                isCall ? ArcticGlassTheme.mintCall : ArcticGlassTheme.crimsonPut,
+                true
+            )
+        }
+        switch orchestrator.armingState {
+        case .blocked(let reason):
+            return ("BLOCKED", "Signal Blocked", reason.displayLabel, ArcticGlassTheme.crimsonPut, false)
+        case .noSignalFound(let reason):
+            return ("WAIT", "NO SIGNAL FOUND", reason.displayLabel, ArcticGlassTheme.chipCyan, false)
+        case .manualScrollRequired(let loaded, let target):
+            return ("SCROLL", "Load Chart History (\(loaded)/\(target))", "Drag chart left on Deck to load deeper bars", ArcticGlassTheme.arcticAmber, false)
+        case .loadingHistory(let loaded, let target):
+            return ("LOAD", "Loading History (\(loaded)/\(target))", "Hydrating closed candles for 5-family confluence", ArcticGlassTheme.chipCyan, false)
+        case .disciplineTelemetryOnly(let reason):
+            return ("SHADOW", "Discipline Mode", reason, ArcticGlassTheme.chipCyan, false)
+        default:
+            return (
+                "SCAN",
+                orchestrator.activeChartSymbol.isEmpty ? "Open Quotex Chart" : "Scanning \(orchestrator.activeChartSymbol)",
+                "Evaluating 5-family orthogonal confluence on closed bars",
+                ArcticGlassTheme.chipCyan,
+                false
+            )
+        }
+    }
+
     private var scanModeAndFilterBar: some View {
-        let readout = orchestrator.liveSignalReadout
-        let readoutColor: Color = {
-            switch readout.action {
-            case .buy: return ArcticGlassTheme.mintCall
-            case .sell, .blocked: return ArcticGlassTheme.crimsonPut
-            case .armingBuy, .armingSell: return ArcticGlassTheme.arcticAmber
-            case .wait: return ArcticGlassTheme.chipCyan
-            }
-        }()
+        let callout = scannerCalloutState
 
         return ArcticGlassCard(cornerRadius: 18, thermalState: thermalMonitor.policy.state) {
             VStack(spacing: 10) {
                 // Live Signal Callout Strip right inside Scanner
                 HStack(spacing: 8) {
-                    Text(readout.action.rawValue)
+                    Text(callout.badge)
                         .font(.system(size: 11, weight: .black, design: .rounded))
-                        .foregroundStyle(
-                            (readout.action == .buy || readout.action == .sell)
-                                ? ArcticGlassTheme.canvasTop
-                                : readoutColor
-                        )
+                        .foregroundStyle(callout.isFilled ? ArcticGlassTheme.onAccentText : callout.color)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(
-                            Capsule().fill(
-                                (readout.action == .buy || readout.action == .sell)
-                                    ? readoutColor
-                                    : readoutColor.opacity(0.18)
-                            )
+                            Capsule().fill(callout.isFilled ? callout.color : callout.color.opacity(0.18))
                         )
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(readout.headline)
+                        Text(callout.headline)
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundStyle(ArcticGlassTheme.textPrimary)
-                        Text(readout.subtitle)
+                        Text(callout.subtitle)
                             .font(.system(size: 10.5))
                             .foregroundStyle(ArcticGlassTheme.textSecondary)
                             .lineLimit(1)
@@ -553,10 +572,14 @@ public struct ScannerDashboardView: View {
 }
 
 /// Battery-friendly native SwiftUI `Canvas` sparkline (zero WebView overhead).
+@MainActor
 private struct SparklineCanvasView: View {
     let values: [Double]
 
     var body: some View {
+        let risingColor = ArcticGlassTheme.mintCall
+        let fallingColor = ArcticGlassTheme.crimsonPut
+
         Canvas { context, size in
             guard values.count >= 2,
                   let minV = values.min(),
@@ -576,7 +599,7 @@ private struct SparklineCanvasView: View {
             let rising = (values.last ?? 0) >= (values.first ?? 0)
             context.stroke(
                 path,
-                with: .color(rising ? ArcticGlassTheme.mintCall : ArcticGlassTheme.crimsonPut),
+                with: .color(rising ? risingColor : fallingColor),
                 lineWidth: 1.8
             )
         }

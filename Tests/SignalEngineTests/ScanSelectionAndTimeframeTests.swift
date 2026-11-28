@@ -209,6 +209,251 @@ final class ScanSelectionAndTimeframeTests: XCTestCase {
         XCTAssertNotNil(hit3)
     }
 
+    func testAntiRepaintPairHopEpochFenceAndExpiryRelease() async {
+        let fsm = ArmingStateMachine()
+        let key = SignalKey(
+            symbol: "EURUSD_otc",
+            marketKind: .otc,
+            timeframe: .m1,
+            expiryMode: .timer,
+            durationSec: 60,
+            anchorEpochSec: 1_750_000_100,
+            sessionEpoch: 1
+        )
+        let locked = LockedSignal(
+            key: key,
+            symbol: "EURUSD_otc",
+            displayName: "EUR/USD (OTC)",
+            marketKind: .otc,
+            timeframe: .m1,
+            direction: .call,
+            strategyID: .s1QuantMeanReversion,
+            entryMode: .nextCandle,
+            expiryMode: .timer,
+            expiryHorizon: .s60,
+            durationSec: 60,
+            lockedAtEpochSec: 1_750_000_100,
+            tradeStartEpochSec: 1_750_000_100,
+            targetExpiryEpochSec: 1_750_000_160,
+            referencePrice: 1.1000,
+            atr14: 0.0010,
+            payoutDecimal: 0.85,
+            tier: .higher,
+            confluencePct: 84,
+            effectiveConfirmations: 3,
+            strongConfirmations: 1,
+            confirmations: [],
+            estimatedWinRate: 0.62,
+            expectedValue: 0.147,
+            sampleCount: 45,
+            regime: .meanReverting
+        )
+
+        _ = await fsm.switchEpoch(1)
+        let lockedState = await fsm.lockSignal(locked, serverNow: 1_750_000_100)
+        if case .lockedSignal(let s) = lockedState {
+            XCTAssertEqual(s.key, key)
+        } else {
+            XCTFail("Expected lockedSignal")
+        }
+
+        let scope1 = ActiveLockScope(
+            symbol: "EURUSD_otc",
+            timeframe: .m1,
+            expiryMode: .timer,
+            durationSec: 60,
+            sessionEpoch: 1
+        )
+        let activeBeforeExpiry = await fsm.activeLock(for: scope1, serverNow: 1_750_000_130)
+        XCTAssertEqual(activeBeforeExpiry?.id, locked.id)
+
+        // Pair-hop advances sessionEpoch -> active scope for new epoch has no stale lock
+        let afterHop = await fsm.switchEpoch(2)
+        XCTAssertEqual(afterHop, .idle)
+        let scope2 = ActiveLockScope(
+            symbol: "GBPUSD_otc",
+            timeframe: .m1,
+            expiryMode: .timer,
+            durationSec: 60,
+            sessionEpoch: 2
+        )
+        let hopActive = await fsm.activeLock(for: scope2, serverNow: 1_750_000_131)
+        XCTAssertNil(hopActive)
+
+        // Re-lock on epoch 2 and verify expiry release past targetExpiryEpochSec
+        let key2 = SignalKey(
+            symbol: "GBPUSD_otc",
+            marketKind: .otc,
+            timeframe: .m1,
+            expiryMode: .timer,
+            durationSec: 60,
+            anchorEpochSec: 1_750_000_200,
+            sessionEpoch: 2
+        )
+        let locked2 = LockedSignal(
+            key: key2,
+            symbol: "GBPUSD_otc",
+            displayName: "GBP/USD (OTC)",
+            marketKind: .otc,
+            timeframe: .m1,
+            direction: .put,
+            strategyID: .s2DynamicSRRejection,
+            entryMode: .nextCandle,
+            expiryMode: .timer,
+            expiryHorizon: .s60,
+            durationSec: 60,
+            lockedAtEpochSec: 1_750_000_200,
+            tradeStartEpochSec: 1_750_000_200,
+            targetExpiryEpochSec: 1_750_000_260,
+            referencePrice: 1.2500,
+            atr14: 0.0010,
+            payoutDecimal: 0.85,
+            tier: .veryStrong,
+            confluencePct: 88,
+            effectiveConfirmations: 4,
+            strongConfirmations: 2,
+            confirmations: [],
+            estimatedWinRate: 0.64,
+            expectedValue: 0.184,
+            sampleCount: 50,
+            regime: .meanReverting
+        )
+        _ = await fsm.lockSignal(locked2, serverNow: 1_750_000_200)
+        let expired = await fsm.expireLocksIfElapsed(nowServerEpoch: 1_750_000_265)
+        XCTAssertEqual(expired.count, 1)
+        XCTAssertEqual(expired.first?.key, key2)
+    }
+
+    func testSafeMarginTrackerAllFiveZonesAndPermanentInvalidatedLatch() async {
+        let tracker = SafeMarginTracker()
+        let baseEpoch: TimeInterval = 1_750_000_000
+        let atr = 0.0010
+        let refPrice = 1.1000
+        let key = SignalKey(
+            symbol: "EURUSD",
+            marketKind: .live,
+            timeframe: .m5,
+            expiryMode: .time,
+            durationSec: 300,
+            anchorEpochSec: Int64(baseEpoch + 300),
+            sessionEpoch: 1
+        )
+        let signal = LockedSignal(
+            key: key,
+            symbol: "EURUSD",
+            displayName: "EUR/USD",
+            marketKind: .live,
+            timeframe: .m5,
+            direction: .call,
+            strategyID: .s1QuantMeanReversion,
+            entryMode: .nextCandle,
+            expiryMode: .time,
+            expiryHorizon: .s300,
+            durationSec: 300,
+            lockedAtEpochSec: baseEpoch,
+            tradeStartEpochSec: baseEpoch,
+            targetExpiryEpochSec: baseEpoch + 300,
+            referencePrice: refPrice,
+            atr14: atr,
+            payoutDecimal: 0.85,
+            tier: .veryStrong,
+            confluencePct: 88,
+            effectiveConfirmations: 4,
+            strongConfirmations: 2,
+            confirmations: [],
+            estimatedWinRate: 0.63,
+            expectedValue: 0.165,
+            sampleCount: 60,
+            regime: .meanReverting
+        )
+
+        // Zone 1: Optimal (at or slightly better than reference price)
+        let optimal = await tracker.evaluate(signal: signal, currentPrice: refPrice - 0.0001, serverNow: baseEpoch + 5)
+        XCTAssertEqual(optimal, .optimal)
+        XCTAssertFalse(optimal.isTerminal)
+
+        // Zone 2: Marginal (small adverse chase)
+        let marginal = await tracker.evaluate(signal: signal, currentPrice: refPrice + 0.30 * atr, serverNow: baseEpoch + 10)
+        if case .marginal = marginal {} else {
+            XCTFail("Expected .marginal for mild adverse move, got \(marginal)")
+        }
+
+        // Zone 3: Do Not Chase (large adverse chase in direction of CALL)
+        let doNotChase = await tracker.evaluate(signal: signal, currentPrice: refPrice + 0.85 * atr, serverNow: baseEpoch + 15)
+        XCTAssertEqual(doNotChase, .doNotChase)
+
+        // Zone 4: Deep Pullback Caution (deep move against CALL, not yet invalidating)
+        let pullback = await tracker.evaluate(signal: signal, currentPrice: refPrice - 0.70 * atr, serverNow: baseEpoch + 20)
+        XCTAssertEqual(pullback, .deepPullbackCaution)
+
+        // Zone 5: Permanent Invalidated Latch (extreme breach against CALL >= 1.2 * ATR)
+        let invalidated = await tracker.evaluate(signal: signal, currentPrice: refPrice - 1.50 * atr, serverNow: baseEpoch + 25)
+        XCTAssertEqual(invalidated, .invalidated)
+        XCTAssertTrue(invalidated.isTerminal)
+
+        // Monotone-terminal latch: returning to exact entry price MUST remain .invalidated forever for this key
+        let afterBounce = await tracker.evaluate(signal: signal, currentPrice: refPrice, serverNow: baseEpoch + 30)
+        XCTAssertEqual(afterBounce, .invalidated)
+
+        // Separate key verifies cutoff / expiry terminal transitions
+        let keyCutoff = SignalKey(
+            symbol: "EURUSD",
+            marketKind: .live,
+            timeframe: .m1,
+            expiryMode: .time,
+            durationSec: 60,
+            anchorEpochSec: Int64(baseEpoch + 60),
+            sessionEpoch: 2
+        )
+        let signalCutoff = LockedSignal(
+            key: keyCutoff,
+            symbol: "EURUSD",
+            displayName: "EUR/USD",
+            marketKind: .live,
+            timeframe: .m1,
+            direction: .call,
+            strategyID: .s1QuantMeanReversion,
+            entryMode: .nextCandle,
+            expiryMode: .time,
+            expiryHorizon: .s60,
+            durationSec: 60,
+            lockedAtEpochSec: baseEpoch,
+            tradeStartEpochSec: baseEpoch,
+            targetExpiryEpochSec: baseEpoch + 60,
+            referencePrice: refPrice,
+            atr14: atr,
+            payoutDecimal: 0.85,
+            tier: .higher,
+            confluencePct: 82,
+            effectiveConfirmations: 3,
+            strongConfirmations: 1,
+            confirmations: [],
+            estimatedWinRate: 0.61,
+            expectedValue: 0.128,
+            sampleCount: 40,
+            regime: .meanReverting
+        )
+        let expired = await tracker.evaluate(signal: signalCutoff, currentPrice: refPrice, serverNow: baseEpoch + 62)
+        XCTAssertEqual(expired, .expiredWaitNext)
+        XCTAssertTrue(expired.isTerminal)
+    }
+
+    func testThermalPolicyAllowAnimationsAndThemeInvariants() {
+        XCTAssertTrue(ThermalPolicy.forState(.nominal).allowAnimations)
+        XCTAssertTrue(ThermalPolicy.forState(.fair).allowAnimations)
+        XCTAssertFalse(ThermalPolicy.forState(.serious).allowAnimations)
+        XCTAssertFalse(ThermalPolicy.forState(.critical).allowAnimations)
+
+        XCTAssertEqual(KairOSThemeID.allCases.count, 4)
+        for theme in KairOSThemeID.allCases {
+            XCTAssertGreaterThanOrEqual(theme.palette.webViewScrim.opacity, 0.72)
+            XCTAssertEqual(theme.palette.onAccentText.hex, 0x050F20)
+        }
+        XCTAssertFalse(KairOSThemeID.pureStealthOLED.palette.usesBlur)
+        XCTAssertEqual(KairOSThemeID.pureStealthOLED.palette.canvasTop.hex, 0x000000)
+        XCTAssertLessThanOrEqual(KairOSThemeID.saharaSandGlass.palette.canvasTop.hex, 0x261D15)
+    }
+
     private func makeDummyCandidate(armPrice: Double, sigmaEWMA: Double) -> SignalCandidate {
         let bucket = StrategyBucketKey(
             symbol: "EURUSD_otc",

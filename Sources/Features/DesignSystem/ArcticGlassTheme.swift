@@ -1,66 +1,53 @@
 import SwiftUI
 
-/// Arctic Glass & Sapphire visual tokens engineered for high-contrast glanceability,
-/// thermal discipline, and zero idle animation overhead.
+/// Dynamic theme facade forwarding legacy Arctic Glass visual tokens to the active
+/// WCAG 2.1 AA `KairOSThemeManager.shared.currentPalette` with thermal and OLED zero-blur discipline.
 public enum ArcticGlassTheme {
-    // MARK: - Sapphire Atmosphere Canvas
-    public static let canvasTop = Color(hex: 0x050F20)
-    public static let canvasMid = Color(hex: 0x0B2242)
-    public static let canvasBottom = Color(hex: 0x0E3356)
-    public static let canvasAmbientGlow = Color(hex: 0x1988B8).opacity(0.14)
-    public static let flatThermalCanvas = Color(hex: 0x061326)
-    public static let flatThermalSurface = Color(hex: 0x0D1F38)
-    public static let cardSurfaceFill = Color(hex: 0x0B1E38).opacity(0.62)
+    // MARK: - Canvas & Surfaces (15 color forwarders + additive helpers)
+    @MainActor public static var canvasTop: Color { KairOSThemeManager.shared.currentPalette.canvasTop.color }
+    @MainActor public static var canvasMid: Color { KairOSThemeManager.shared.currentPalette.canvasMid.color }
+    @MainActor public static var canvasBottom: Color { KairOSThemeManager.shared.currentPalette.canvasBottom.color }
+    @MainActor public static var canvasAmbientGlow: Color { KairOSThemeManager.shared.currentPalette.canvasAmbientGlow.color }
+    @MainActor public static var flatThermalCanvas: Color { KairOSThemeManager.shared.currentPalette.flatThermalCanvas.color }
+    @MainActor public static var flatThermalSurface: Color { KairOSThemeManager.shared.currentPalette.flatThermalSurface.color }
+    @MainActor public static var cardSurfaceFill: Color { KairOSThemeManager.shared.currentPalette.glassSurface.color }
 
     // MARK: - Semantic Glow & Status Palette
-    public static let mintCall = Color(hex: 0x1EF5A8)
-    public static let arcticCyan = Color(hex: 0x29D6FF)
-    public static let chipCyan = Color(hex: 0x3CE3FF)
-    public static let crimsonPut = Color(hex: 0xFF4D5E)
-    public static let arcticAmber = Color(hex: 0xFFB020)
-    public static let violetAccent = Color(hex: 0x7B6CFF)
+    @MainActor public static var mintCall: Color { KairOSThemeManager.shared.currentPalette.bullish.color }
+    @MainActor public static var arcticCyan: Color { KairOSThemeManager.shared.currentPalette.accent.color }
+    @MainActor public static var chipCyan: Color { KairOSThemeManager.shared.currentPalette.accentBright.color }
+    @MainActor public static var crimsonPut: Color { KairOSThemeManager.shared.currentPalette.bearish.color }
+    @MainActor public static var arcticAmber: Color { KairOSThemeManager.shared.currentPalette.warning.color }
+    @MainActor public static var violetAccent: Color { KairOSThemeManager.shared.currentPalette.violet.color }
 
     // MARK: - Typography
-    public static let textPrimary = Color(hex: 0xF4F9FF)
-    public static let textSecondary = Color(hex: 0x8FB3D4)
+    @MainActor public static var textPrimary: Color { KairOSThemeManager.shared.currentPalette.textPrimary.color }
+    @MainActor public static var textSecondary: Color { KairOSThemeManager.shared.currentPalette.textSecondary.color }
 
-    // MARK: - Gradients & Hairlines
-    public static var sapphireAtmosphereGradient: LinearGradient {
-        LinearGradient(
-            colors: [canvasTop, canvasMid, canvasBottom],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+    // MARK: - v2 Additive Semantic Tokens
+    @MainActor public static var onAccentText: Color { KairOSThemeManager.shared.currentPalette.onAccentText.color }
+    @MainActor public static var neutralMuted: Color { KairOSThemeManager.shared.currentPalette.neutral.color }
+    @MainActor public static var webViewScrim: Color { KairOSThemeManager.shared.currentPalette.webViewScrim.color }
+    @MainActor public static var borderHairline: Color { KairOSThemeManager.shared.currentPalette.border.color }
+
+    // MARK: - Gradients & Hairlines (4 gradient forwarders)
+    @MainActor public static var sapphireAtmosphereGradient: LinearGradient {
+        KairOSThemeManager.shared.currentPalette.canvasGradient
     }
 
-    public static var callMintCyanGradient: LinearGradient {
-        LinearGradient(
-            colors: [mintCall, arcticCyan],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+    @MainActor public static var callMintCyanGradient: LinearGradient {
+        KairOSThemeManager.shared.currentPalette.bullishAccentGradient
     }
 
-    public static var secondaryBadgeHairline: LinearGradient {
-        LinearGradient(
-            colors: [violetAccent.opacity(0.85), arcticCyan.opacity(0.85)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+    @MainActor public static var secondaryBadgeHairline: LinearGradient {
+        KairOSThemeManager.shared.currentPalette.secondaryHairlineGradient
     }
 
-    public static var specularHairlineGradient: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color(red: 140.0 / 255.0, green: 225.0 / 255.0, blue: 1.0, opacity: 0.30),
-                Color.white.opacity(0.06),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+    @MainActor public static var specularHairlineGradient: LinearGradient {
+        KairOSThemeManager.shared.currentPalette.specularHairlineGradient
     }
 
-    public static func isFlatFallbackRequired(
+    public nonisolated static func isFlatFallbackRequired(
         thermalState: ProcessInfo.ThermalState,
         reduceTransparency: Bool
     ) -> Bool {
@@ -77,8 +64,9 @@ public extension Color {
     }
 }
 
-/// Full-bleed dark oceanic sapphire background for non-WebView tabs, automatically
-/// flattening to solid `#061326` under `.serious`/`.critical` thermal states or Reduce Transparency.
+/// Full-bleed themed atmosphere background, automatically flattening under `.serious`/`.critical`
+/// thermal states, Reduce Transparency, or Pure Stealth OLED (`usesBlur == false`).
+@MainActor
 public struct SapphireAtmosphereBackground: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     public let thermalState: ProcessInfo.ThermalState
@@ -88,16 +76,19 @@ public struct SapphireAtmosphereBackground: View {
     }
 
     public var body: some View {
+        let palette = KairOSThemeManager.shared.currentPalette
+        let flat = ArcticGlassTheme.isFlatFallbackRequired(
+            thermalState: thermalState,
+            reduceTransparency: reduceTransparency
+        ) || !palette.usesBlur
+
         ZStack {
-            if ArcticGlassTheme.isFlatFallbackRequired(
-                thermalState: thermalState,
-                reduceTransparency: reduceTransparency
-            ) {
-                ArcticGlassTheme.flatThermalCanvas
+            if flat {
+                palette.flatThermalCanvas.color
             } else {
-                ArcticGlassTheme.sapphireAtmosphereGradient
+                palette.canvasGradient
                 RadialGradient(
-                    colors: [ArcticGlassTheme.canvasAmbientGlow, .clear],
+                    colors: [palette.canvasAmbientGlow.color, .clear],
                     center: .top,
                     startRadius: 16,
                     endRadius: 360
@@ -109,6 +100,7 @@ public struct SapphireAtmosphereBackground: View {
 }
 
 /// Crisp tracked `KAIROS` header wordmark with optional subtle subtitle badge.
+@MainActor
 public struct KairosWordmarkView: View {
     public let subtitle: String?
 
@@ -142,7 +134,9 @@ public struct KairosWordmarkView: View {
     }
 }
 
-/// Frosted Arctic Glass card container with 1 px specular hairline border and thermal fallback.
+/// Frosted themed glass card container with 1 px specular hairline border, thermal fallback,
+/// and Pure Stealth OLED zero-blur enforcement.
+@MainActor
 public struct ArcticGlassCard<Content: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     public let cornerRadius: CGFloat
@@ -163,28 +157,29 @@ public struct ArcticGlassCard<Content: View>: View {
     }
 
     public var body: some View {
+        let palette = KairOSThemeManager.shared.currentPalette
         let flat = ArcticGlassTheme.isFlatFallbackRequired(
             thermalState: thermalState,
             reduceTransparency: reduceTransparency
-        )
+        ) || !palette.usesBlur
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         content()
             .padding(14)
             .background {
                 if flat {
-                    shape.fill(ArcticGlassTheme.flatThermalSurface)
+                    shape.fill(palette.usesBlur ? palette.flatThermalSurface.color : palette.glassSurface.color)
                 } else {
                     shape
                         .fill(.ultraThinMaterial)
-                        .overlay(shape.fill(ArcticGlassTheme.cardSurfaceFill))
+                        .overlay(shape.fill(palette.glassSurface.color))
                 }
             }
             .overlay {
                 if let accentBorder {
                     shape.stroke(accentBorder.opacity(0.75), lineWidth: 1.0)
                 } else {
-                    shape.stroke(ArcticGlassTheme.specularHairlineGradient, lineWidth: 1.0)
+                    shape.stroke(palette.specularHairlineGradient, lineWidth: 1.0)
                 }
             }
     }

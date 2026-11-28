@@ -21,38 +21,6 @@ public struct PairLiveDiagnostics: Sendable, Equatable {
     public let updatedAt: TimeInterval
 }
 
-/// Unmistakable user-facing directional state displayed on the Split-Deck Signal Indicator.
-public enum LiveSignalAction: String, Sendable, Equatable {
-    case buy = "BUY ▲"
-    case sell = "SELL ▼"
-    case armingBuy = "ARM BUY"
-    case armingSell = "ARM SELL"
-    case wait = "WAIT"
-    case blocked = "BLOCKED"
-}
-
-/// Thin compatibility adapter surfaced on legacy Split-Deck HUD until Session 2 retires it.
-/// Backed strictly by the KairOS v2 anti-repaint locked FSM (zero raw-tick flipper).
-public struct LiveSignalReadout: Sendable, Equatable {
-    public let action: LiveSignalAction
-    public let headline: String
-    public let subtitle: String
-    public let confidencePct: Int
-    public let recommendedExpiry: String
-    public let isDemoPreview: Bool
-    public let isVerifiedEdge: Bool
-
-    public static let initial = LiveSignalReadout(
-        action: .wait,
-        headline: "WAIT",
-        subtitle: "Open any Quotex chart to start scanning",
-        confidencePct: 0,
-        recommendedExpiry: "1m",
-        isDemoPreview: false,
-        isVerifiedEdge: false
-    )
-}
-
 /// Central `@MainActor @Observable` orchestration hub connecting passive Quotex telemetry,
 /// clock sync, fail-closed health watchdog, `LiveMarketBuffer`, `HTFSynthesizer`,
 /// KairOS v2 `QuantMathEngine` / `OrthogonalConfluenceEngine` / `SafeMarginTracker` /
@@ -81,8 +49,6 @@ public final class SignalOrchestrator {
     public private(set) var latestConfirmedOrArmedSignal: SignalCandidate?
     public private(set) var stallReconnecting: Bool = false
     public private(set) var isAuthenticated: Bool = false
-    public private(set) var showDemoLiveSignalPreview: Bool = true
-    public private(set) var liveSignalReadout: LiveSignalReadout = .initial
 
     // MARK: - KairOS v2 Observable Engine State (Consumed by Session 2 UI)
     public private(set) var sessionEpoch: UInt64 = 0
@@ -218,9 +184,6 @@ public final class SignalOrchestrator {
         if let pairs = try? await marketDataStore.loadSelectedPairs() {
             self.selectedPairs = pairs
         }
-        if let rawPreview = try? await marketDataStore.getMeta(.demoLiveSignalPreview) {
-            self.showDemoLiveSignalPreview = (rawPreview != "0")
-        }
         if let rawPolicy = try? await marketDataStore.getMeta(.recoveryPolicy),
            let policy = RecoveryPolicy(rawValue: rawPolicy)
         {
@@ -254,7 +217,6 @@ public final class SignalOrchestrator {
         await externalFeeds.refreshMacroNewsIfNeeded()
         await rebuildActiveAggregators()
         await refreshRiskState()
-        recomputeLiveSignalReadout()
         startHousekeepingLoop()
         CrashAndErrorLogger.shared.log(.info, category: "Orchestrator", "SignalOrchestrator v2 started (mode=\(scanMode.rawValue), policy=\(recoveryPolicy.rawValue))")
     }
@@ -264,6 +226,7 @@ public final class SignalOrchestrator {
         housekeepingTask = nil
         activeScanTask?.cancel()
         activeScanTask = nil
+        feedbackEngine.triggerScanStopped()
         bridgeController.stopAutoScrollback()
         let sync = clockSync
         Task { await sync.stopNetworkPathMonitoring() }
@@ -371,9 +334,11 @@ public final class SignalOrchestrator {
         let symbol = activeChartSymbol
         guard !symbol.isEmpty, let inst = instrumentsBySymbol[symbol] else {
             self.armingState = await armingFSM.setNoSignalFound(.other("Open any Quotex chart to scan"))
+            feedbackEngine.triggerNoSignalFound()
             pushHUDModelToPiP(force: true)
             return
         }
+        feedbackEngine.triggerScanStarted()
         let tf = resolveActiveScanTimeframe(for: symbol)
         let key = InstrumentKey(symbol: symbol, timeframe: tf, marketKind: inst.marketKind)
         var bars = await liveMarketBuffer.closedCandles(for: key)
@@ -385,6 +350,7 @@ public final class SignalOrchestrator {
         }
         guard let lastBar = bars.last else {
             self.armingState = await armingFSM.setLoadingHistory(loaded: bars.count, target: historyTargetBars)
+            feedbackEngine.triggerScanStopped()
             pushHUDModelToPiP(force: true)
             return
         }
@@ -399,12 +365,6 @@ public final class SignalOrchestrator {
     }
 
     // MARK: - User Scan Selection & Legacy Settings Actions
-
-    public func setDemoLiveSignalPreview(_ enabled: Bool) async {
-        self.showDemoLiveSignalPreview = enabled
-        try? await marketDataStore.setMeta(.demoLiveSignalPreview, value: enabled ? "1" : "0")
-        recomputeLiveSignalReadout()
-    }
 
     public func setScanMode(_ mode: ScanMode) async {
         self.scanMode = mode
@@ -818,9 +778,16 @@ public final class SignalOrchestrator {
                     serverNow: serverNow
                 )
                 if nextMargin != locked.safeMargin {
+                    let enteredOptimal: Bool = {
+                        if case .optimal = nextMargin { return true }
+                        return false
+                    }()
                     if let updated = await armingFSM.updateSafeMargin(for: locked.key, safeMargin: nextMargin) {
                         self.lockedSignal = updated
                         self.armingState = .lockedSignal(updated)
+                        if enteredOptimal {
+                            _ = feedbackEngine.triggerSafeMarginReached(signalID: updated.id.uuidString)
+                        }
                         pushHUDModelToPiP(force: nextMargin.isTerminal)
                     }
                 }
@@ -1100,6 +1067,7 @@ public final class SignalOrchestrator {
         else {
             let reason = eval.noSignalReason ?? .insufficientConfluence(aligned: eval.effectiveConfirmations, required: 3)
             self.armingState = await armingFSM.setNoSignalFound(reason)
+            feedbackEngine.triggerNoSignalFound()
             pushHUDModelToPiP(force: true)
             return
         }
@@ -1333,7 +1301,7 @@ public final class SignalOrchestrator {
             self.latestConfirmedOrArmedSignal = committed.legacyCandidate
             self.armingState = nextState
             if committed.id == locked.id {
-                feedbackEngine.triggerConfirmed(signal: winner)
+                feedbackEngine.triggerLockedSignal(committed)
             }
             pushHUDModelToPiP(force: true)
         }
@@ -1662,153 +1630,7 @@ public final class SignalOrchestrator {
             return
         }
         lastHUDPushMonotonic = nowMono
-        recomputeLiveSignalReadout()
         pipCoordinator.updateModel(currentHUDRenderModel())
-    }
-
-    /// Thin compatibility adapter backing `liveSignalReadout` strictly from the KairOS v2
-    /// anti-repaint locked FSM (Section 5b raw-tick EMA/RSI flipper permanently removed).
-    public func recomputeLiveSignalReadout() {
-        if case .signalsDisabled(let reason) = healthState {
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "BLOCKED",
-                subtitle: "Telemetry offline: \(reason)",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-            return
-        }
-
-        switch riskState {
-        case .cooldownLocked(let anchor):
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "LOCKED",
-                subtitle: "Cooldown active (\(anchor.reason.rawValue))",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-            return
-        case .dailyStopLocked(let anchor):
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "DAILY STOP",
-                subtitle: "Daily stop active (\(anchor.reason.rawValue))",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-            return
-        case .dailyProfitLocked(let anchor):
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "PROFIT LOCK",
-                subtitle: "Daily profit protected (\(anchor.reason.rawValue))",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-            return
-        default:
-            break
-        }
-
-        if let news = activeNewsBlackout {
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "NEWS BLOCK",
-                subtitle: "\(news.currency) high-impact: \(news.title)",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-            return
-        }
-
-        // Active locked KairOS v2 signal (gated on activeChartSymbol)
-        if case .lockedSignal(let sig) = armingState, sig.symbol == activeChartSymbol {
-            let isCall = sig.direction == .call
-            let badge = sig.isDemoWarmupUncalibrated
-                ? "DEMO WARMUP (N=\(sig.sampleCount)/30 • Uncalibrated)"
-                : String(format: "%@ • EV %+.1f%% • %@", sig.tier.displayLabel, sig.expectedValue * 100.0, sig.safeMargin.badgeLabel)
-            liveSignalReadout = LiveSignalReadout(
-                action: isCall ? .buy : .sell,
-                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
-                subtitle: badge,
-                confidencePct: sig.confluencePct,
-                recommendedExpiry: sig.expiryHorizon.displayLabel,
-                isDemoPreview: sig.isDemoWarmupUncalibrated,
-                isVerifiedEdge: !sig.isDemoWarmupUncalibrated
-            )
-            return
-        }
-
-        switch armingState {
-        case .confirmed(let sig, _) where sig.bucket.symbol == activeChartSymbol:
-            let isCall = sig.direction == .call
-            liveSignalReadout = LiveSignalReadout(
-                action: isCall ? .buy : .sell,
-                headline: isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)",
-                subtitle: String(format: "Verified Edge • EV %+.1f%% • %@", sig.expectedValue * 100.0, sig.bucket.expiryHorizon.displayLabel),
-                confidencePct: max(50, min(99, Int((sig.calibratedWinProb * 100.0).rounded()))),
-                recommendedExpiry: sig.bucket.expiryHorizon.displayLabel,
-                isDemoPreview: false, isVerifiedEdge: true
-            )
-        case .arming(let cand, _) where cand.bucket.symbol == activeChartSymbol:
-            let isCall = cand.direction == .call
-            liveSignalReadout = LiveSignalReadout(
-                action: isCall ? .armingBuy : .armingSell,
-                headline: isCall ? "READY: BUY ▲" : "READY: SELL ▼",
-                subtitle: "Arming • \(cand.bucket.expiryHorizon.displayLabel)",
-                confidencePct: max(45, min(95, Int(cand.setupQualityScore.rounded()))),
-                recommendedExpiry: cand.bucket.expiryHorizon.displayLabel,
-                isDemoPreview: false, isVerifiedEdge: true
-            )
-        case .blocked(let reason):
-            liveSignalReadout = LiveSignalReadout(
-                action: .blocked, headline: "BLOCKED",
-                subtitle: reason.displayLabel,
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        case .noSignalFound(let reason):
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "NO SIGNAL FOUND",
-                subtitle: reason.displayLabel,
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        case .loadingHistory(let loaded, let target):
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "LOADING",
-                subtitle: "History \(loaded)/\(target) bars",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        case .autoScrolling(let attempt):
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "SCROLLING",
-                subtitle: "Auto-loading chart history (burst \(attempt))",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        case .manualScrollRequired(let loaded, let target):
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "SCROLL CHART",
-                subtitle: "Drag chart left to load \(loaded)/\(target) bars",
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        case .disciplineTelemetryOnly(let reason):
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "DISCIPLINE",
-                subtitle: reason,
-                confidencePct: 0, recommendedExpiry: "—",
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        default:
-            liveSignalReadout = LiveSignalReadout(
-                action: .wait, headline: "SCANNING",
-                subtitle: activeChartSymbol.isEmpty
-                    ? "Open any Quotex chart to start scanning"
-                    : "Evaluating 5-family orthogonal confluence on \(activeChartSymbol)",
-                confidencePct: 0, recommendedExpiry: resolveRequestedExpiry(for: activeChartSymbol, timeframe: resolveActiveScanTimeframe(for: activeChartSymbol)).displayLabel,
-                isDemoPreview: false, isVerifiedEdge: false
-            )
-        }
     }
 
     private static func prettyDisplayName(for symbol: String) -> String {
