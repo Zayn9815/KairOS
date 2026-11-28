@@ -312,7 +312,7 @@ final class QuantMathTests: XCTestCase {
             XCTAssertTrue(pe.normalizedEntropy.isFinite, "PE_3 must be finite at N=\(n)")
             XCTAssertGreaterThanOrEqual(pe.normalizedEntropy, 0.0)
             XCTAssertLessThanOrEqual(pe.normalizedEntropy, 1.0)
-            XCTAssertFalse(pe.isEntropyVetoed, "Clean trending bars must not trigger tie-fraction hard veto at N=\(n)")
+            XCTAssertFalse(pe.isHardVetoed, "Clean trending bars must not trigger tie-fraction hard veto at N=\(n)")
 
             // Adaptive computeZLow
             let zLow = QuantMathEngine.computeZLow(closes: closes, period: min(14, closes.count))
@@ -526,16 +526,14 @@ final class QuantMathTests: XCTestCase {
             varianceRatio4: 1.0,
             zStar4: 0.1,
             chop14: 58.0,
-            ouHalfLifeBars: nil,
-            ouGamma: nil,
+            ewmaVolatility: 0.0001,
+            ewmaVolPercentile120: 0.10,
+            isPinRiskBlocked: true,
             kalmanLevel: 1.1000,
             kalmanVelocity: 0.0002,
-            kalmanVelocityZ: 1.8,
-            sigmaEWMA: 0.0001,
-            sigmaEWMAPercentile: 0.10,
-            isPinRiskBlocked: true,
-            isLowVolBlocked: true,
-            isDojiClusterBlocked: false,
+            kalmanInnovationZ: 1.8,
+            ouGamma: nil,
+            ouHalfLifeBars: nil,
             session: .london,
             regimeWeight: 1.0,
             warmupTier: .fullQuant
@@ -589,7 +587,7 @@ final class QuantMathTests: XCTestCase {
             marketKind: .live,
             signalTimeframe: .m1,
             expiryHorizon: .s60,
-            strategyID: .s1MeanReversion,
+            strategyID: .s1QuantMeanReversion,
             entryMode: .nextCandle
         )
         let s1Candidate = SignalCandidate(
