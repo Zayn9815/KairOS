@@ -637,16 +637,26 @@ public struct SignalDecisionCardView: View {
         switch reason {
         case .insufficientConfluence(let aligned, let required):
             return "Only \(aligned) of \(required) checks agree — waiting for a cleaner move"
-        case .opposingStrongFactor:
+        case .opposingStructure:
+            return "Higher-timeframe trend disagrees — skipping trade"
+        case .opposingStrongConfirmation:
             return "Mixed signals across indicators — skipping to protect win rate"
+        case .missingAnchorOrTrigger:
+            return "Waiting for a confirmed candle trigger"
         case .hardVeto(let detail):
             return "Filtered out: \(detail)"
-        case .latencyOrJitterExceeded:
-            return "Price feed is choppy — waiting for stable quotes"
-        case .uncalibratedShadowOnly(let samples, let required):
-            return "Learning this setup (\(samples)/\(required) tracked trades)"
         case .belowEVFloor:
             return "Expected edge too small at current payout"
+        case .uncalibratedShadowOnly(let samples, let required):
+            return "Learning this setup (\(samples)/\(required) tracked trades)"
+        case .regimeChopOrRandomWalk:
+            return "Market is choppy and sideways — waiting for cleaner direction"
+        case .latencyOrJitterExceeded:
+            return "Price feed is choppy — waiting for stable quotes"
+        case .payoutBelowFloor(let actualPct, let requiredPct):
+            return "Payout \(Int(actualPct.rounded()))% is below your \(Int(requiredPct.rounded()))% minimum"
+        case .riskLocked(let detail):
+            return "Safety rule active: \(detail)"
         case .other(let msg):
             return msg
         }
@@ -664,6 +674,14 @@ public struct SignalDecisionCardView: View {
             return "Too close to candle close — waiting for next candle"
         case .telemetryUnhealthy(let msg):
             return "Feed check paused signals: \(msg)"
+        case .clockUnsynced:
+            return "Syncing server clock before locking signals"
+        case .rolloverBlackout:
+            return "Paused during daily rollover window"
+        case .insufficientHistory(let loaded, let required):
+            return "Loading chart history (\(loaded)/\(required) candles)"
+        case .latencyExceeded:
+            return "Quote latency too high — waiting for stable feed"
         }
     }
 }
