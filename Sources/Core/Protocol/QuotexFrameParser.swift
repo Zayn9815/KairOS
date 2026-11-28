@@ -53,7 +53,12 @@ public actor QuotexFrameParser {
 
     // MARK: - Text Frame Ingestion
 
-    public func parseTextFrame(_ text: String, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
+    public func parseTextFrame(
+        _ text: String,
+        monotonicArrivalSec: Double,
+        socketId: Int = 0,
+        serverNowEpochSec: Double? = nil
+    ) -> [QXPassiveEvent] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
@@ -89,7 +94,12 @@ public actor QuotexFrameParser {
                 return []
             }
             let payload: Any? = array.count > 1 ? array[1] : nil
-            return dispatchEvent(name: eventName, payload: payload, monotonicArrivalSec: monotonicArrivalSec)
+            return dispatchEvent(
+                name: eventName,
+                payload: payload,
+                monotonicArrivalSec: monotonicArrivalSec,
+                serverNowEpochSec: serverNowEpochSec
+            )
         }
 
         return []
@@ -97,7 +107,12 @@ public actor QuotexFrameParser {
 
     // MARK: - Binary Frame Ingestion (FIFO 45N- Binding)
 
-    public func parseBinaryFrame(_ rawData: Data, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
+    public func parseBinaryFrame(
+        _ rawData: Data,
+        monotonicArrivalSec: Double,
+        socketId: Int = 0,
+        serverNowEpochSec: Double? = nil
+    ) -> [QXPassiveEvent] {
         guard var queue = pendingBinaryEventsBySocket[socketId], !queue.isEmpty else {
             return []
         }
@@ -116,20 +131,67 @@ public actor QuotexFrameParser {
             return [.parseAnomaly(eventName: eventName, detail: "Binary payload is not valid JSON (\(rawData.count) bytes)")]
         }
 
-        return dispatchEvent(name: eventName, payload: parsed, monotonicArrivalSec: monotonicArrivalSec)
+        return dispatchEvent(
+            name: eventName,
+            payload: parsed,
+            monotonicArrivalSec: monotonicArrivalSec,
+            serverNowEpochSec: serverNowEpochSec
+        )
     }
 
-    public func parseBinaryBase64(_ base64: String, monotonicArrivalSec: Double, socketId: Int = 0) -> [QXPassiveEvent] {
+    public func parseBinaryBase64(
+        _ base64: String,
+        monotonicArrivalSec: Double,
+        socketId: Int = 0,
+        serverNowEpochSec: Double? = nil
+    ) -> [QXPassiveEvent] {
         guard let data = Data(base64Encoded: base64) else {
             _ = consumeTruncatedBinaryFrame(socketId: socketId)
             return [.parseAnomaly(eventName: "binary_base64", detail: "Invalid base64 binary frame")]
         }
-        return parseBinaryFrame(data, monotonicArrivalSec: monotonicArrivalSec, socketId: socketId)
+        return parseBinaryFrame(
+            data,
+            monotonicArrivalSec: monotonicArrivalSec,
+            socketId: socketId,
+            serverNowEpochSec: serverNowEpochSec
+        )
+    }
+
+    /// Parses a binary attachment already zero-copy decoded to a UTF-8 JSON string in JS.
+    public func parseBinaryJSONText(
+        _ jsonText: String,
+        monotonicArrivalSec: Double,
+        socketId: Int = 0,
+        serverNowEpochSec: Double? = nil
+    ) -> [QXPassiveEvent] {
+        guard var queue = pendingBinaryEventsBySocket[socketId], !queue.isEmpty else {
+            return []
+        }
+        let eventName = queue.removeFirst()
+        pendingBinaryEventsBySocket[socketId] = queue
+
+        guard let data = jsonText.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return [.parseAnomaly(eventName: eventName, detail: "Decoded UTF-8 binary payload is not valid JSON (\(jsonText.utf8.count) bytes)")]
+        }
+
+        return dispatchEvent(
+            name: eventName,
+            payload: parsed,
+            monotonicArrivalSec: monotonicArrivalSec,
+            serverNowEpochSec: serverNowEpochSec
+        )
     }
 
     // MARK: - Event Dispatch
 
-    private func dispatchEvent(name: String, payload: Any?, monotonicArrivalSec: Double) -> [QXPassiveEvent] {
+    private func dispatchEvent(
+        name: String,
+        payload: Any?,
+        monotonicArrivalSec: Double,
+        serverNowEpochSec: Double? = nil
+    ) -> [QXPassiveEvent] {
         let lower = name.lowercased()
 
         switch lower {
@@ -139,8 +201,11 @@ public actor QuotexFrameParser {
         case "depth/change", "depth", "sentiment/update", "traders/mood":
             return parseDepthSentiment(payload)
 
-        case "instruments/list", "instruments/update":
+        case "instruments/list":
             return parseInstrumentsList(payload, eventName: name)
+
+        case "instruments/update":
+            return parseInstrumentsUpdate(payload)
 
         case "settings/apply", "settings/list":
             return parseSettingsApply(payload)
@@ -152,7 +217,7 @@ public actor QuotexFrameParser {
             return parseBalance(payload)
 
         case "history/load", "history/list", "history/list/v2":
-            return parseHistoryChunk(payload)
+            return parseHistoryChunk(payload, serverNowEpochSec: serverNowEpochSec)
 
         case "orders/opened", "orders/open", "order/opened":
             return parseOrderOpened(payload)
@@ -213,16 +278,11 @@ public actor QuotexFrameParser {
 
         func appendRatio(symbol: String, rawValue: Double) {
             guard rawValue.isFinite else { return }
-            let ratio: Double
-            if rawValue > 1.0 {
-                ratio = max(0.0, min(1.0, rawValue / 100.0))
-            } else {
-                ratio = max(0.0, min(1.0, rawValue))
-            }
+            let ratio = max(0.0, min(1.0, rawValue / 100.0))
             events.append(.depthSentimentUpdated(symbol: symbol, callRatio: ratio))
         }
 
-        // Format verified from live iPhone capture: [["ATOUSD_otc", 3]]
+        // Format verified from live iPhone capture: [["ATOUSD_otc", 3]] (0...100 scale)
         if let rows = payload as? [[Any]] {
             for row in rows {
                 if row.count >= 2, let symbol = row[0] as? String, let val = Self.asDouble(row[1]) {
@@ -274,53 +334,11 @@ public actor QuotexFrameParser {
         var structuralErrors = 0
 
         for row in rows {
-            let maxNeeded = max(
-                config.colSymbol,
-                config.colDisplayName,
-                config.colStandardPayout,
-                config.colIsOpen,
-                config.colTurboPayout
-            )
-            guard row.count > maxNeeded else {
+            if let info = parseInstrumentRow(row, now: now) {
+                instruments.append(info)
+            } else {
                 structuralErrors += 1
-                continue
             }
-
-            let numericID = Self.asInt(row[0]) ?? 0
-            guard let symbol = row[config.colSymbol] as? String, !symbol.isEmpty else {
-                structuralErrors += 1
-                continue
-            }
-            let displayName = (row[config.colDisplayName] as? String) ?? symbol
-            guard let isOpen = Self.asBool(row[config.colIsOpen]) else {
-                structuralErrors += 1
-                continue
-            }
-            let standardPayout = Self.asDouble(row[config.colStandardPayout]) ?? -1.0
-            let turboPayout = Self.asDouble(row[config.colTurboPayout]) ?? standardPayout
-
-            // Validate payout range 1.0...100.0 (closed instruments may occasionally report 0)
-            let payoutValid = (!isOpen && (standardPayout == 0 || turboPayout == 0))
-                || ((1.0...100.0).contains(standardPayout) && (1.0...100.0).contains(turboPayout))
-            guard payoutValid else {
-                structuralErrors += 1
-                continue
-            }
-
-            let isOTC = symbol.lowercased().contains("_otc")
-                || displayName.lowercased().contains("otc")
-            instruments.append(
-                InstrumentInfo(
-                    numericID: numericID,
-                    symbol: symbol,
-                    displayName: displayName,
-                    marketKind: isOTC ? .otc : .live,
-                    isOpen: isOpen,
-                    standardPayoutPct: standardPayout,
-                    turboPayoutPct: turboPayout,
-                    updatedAt: now
-                )
-            )
         }
 
         if instruments.isEmpty || structuralErrors > (rows.count / 2) {
@@ -335,27 +353,153 @@ public actor QuotexFrameParser {
         return [.instrumentsList(instruments)]
     }
 
+    /// Dedicated branch for single-asset or incremental `"instruments/update"` frames.
+    /// NEVER emits an `"instruments/list"` schema anomaly or `.signalsDisabled`.
+    private func parseInstrumentsUpdate(_ payload: Any?) -> [QXPassiveEvent] {
+        let now = Date().timeIntervalSince1970
+        var instruments: [InstrumentInfo] = []
+
+        if let rows = payload as? [[Any]] {
+            for row in rows {
+                if let info = parseInstrumentRow(row, now: now) {
+                    instruments.append(info)
+                }
+            }
+        } else if let row = payload as? [Any] {
+            if let nested = row.first as? [[Any]] {
+                for r in nested {
+                    if let info = parseInstrumentRow(r, now: now) {
+                        instruments.append(info)
+                    }
+                }
+            } else if let info = parseInstrumentRow(row, now: now) {
+                instruments.append(info)
+            }
+        } else if let dict = payload as? [String: Any] {
+            if let nestedRows = dict["data"] as? [[Any]] {
+                for row in nestedRows {
+                    if let info = parseInstrumentRow(row, now: now) {
+                        instruments.append(info)
+                    }
+                }
+            } else if let symbol = (dict["asset"] as? String) ?? (dict["symbol"] as? String), !symbol.isEmpty {
+                let displayName = (dict["name"] as? String) ?? (dict["displayName"] as? String) ?? symbol
+                let isOpen = Self.asBool(dict["isOpen"] ?? dict["open"]) ?? true
+                let std = Self.asDouble(dict["payment"] ?? dict["standardPayout"] ?? dict["profit"]) ?? -1.0
+                let turbo = Self.asDouble(dict["turbo_payment"] ?? dict["turboPayout"]) ?? std
+                let payoutValid = (!isOpen && (std == 0 || turbo == 0))
+                    || ((1.0...100.0).contains(std) && (1.0...100.0).contains(turbo))
+                if payoutValid {
+                    let isOTC = symbol.lowercased().contains("_otc") || displayName.lowercased().contains("otc")
+                    instruments.append(
+                        InstrumentInfo(
+                            numericID: Self.asInt(dict["id"]) ?? 0,
+                            symbol: symbol,
+                            displayName: displayName,
+                            marketKind: isOTC ? .otc : .live,
+                            isOpen: isOpen,
+                            standardPayoutPct: std,
+                            turboPayoutPct: turbo,
+                            updatedAt: now
+                        )
+                    )
+                }
+            }
+        }
+
+        return instruments.isEmpty ? [] : [.instrumentsList(instruments)]
+    }
+
+    private func parseInstrumentRow(_ row: [Any], now: TimeInterval) -> InstrumentInfo? {
+        let maxNeeded = max(
+            config.colSymbol,
+            config.colDisplayName,
+            config.colStandardPayout,
+            config.colIsOpen,
+            config.colTurboPayout
+        )
+        guard maxNeeded >= 0,
+              config.colSymbol >= 0,
+              config.colDisplayName >= 0,
+              config.colStandardPayout >= 0,
+              config.colIsOpen >= 0,
+              config.colTurboPayout >= 0,
+              row.count > maxNeeded
+        else {
+            return nil
+        }
+
+        let numericID = Self.asInt(row[0]) ?? 0
+        guard let symbol = row[config.colSymbol] as? String, !symbol.isEmpty else {
+            return nil
+        }
+        let displayName = (row[config.colDisplayName] as? String) ?? symbol
+        guard let isOpen = Self.asBool(row[config.colIsOpen]) else {
+            return nil
+        }
+        let standardPayout = Self.asDouble(row[config.colStandardPayout]) ?? -1.0
+        let turboPayout = Self.asDouble(row[config.colTurboPayout]) ?? standardPayout
+
+        let payoutValid = (!isOpen && (standardPayout == 0 || turboPayout == 0))
+            || ((1.0...100.0).contains(standardPayout) && (1.0...100.0).contains(turboPayout))
+        guard payoutValid else {
+            return nil
+        }
+
+        let isOTC = symbol.lowercased().contains("_otc")
+            || displayName.lowercased().contains("otc")
+        return InstrumentInfo(
+            numericID: numericID,
+            symbol: symbol,
+            displayName: displayName,
+            marketKind: isOTC ? .otc : .live,
+            isOpen: isOpen,
+            standardPayoutPct: standardPayout,
+            turboPayoutPct: turboPayout,
+            updatedAt: now
+        )
+    }
+
     private func parseSettingsApply(_ payload: Any?) -> [QXPassiveEvent] {
-        guard let dict = payload as? [String: Any] else { return [] }
+        guard let topDict = payload as? [String: Any] else { return [] }
+        let nestedDict = (topDict["settings"] as? [String: Any])
+            ?? (topDict["data"] as? [String: Any])
+            ?? topDict
+
         var events: [QXPassiveEvent] = []
 
-        let symbol = (dict["asset"] as? String)
-            ?? (dict["symbol"] as? String)
-            ?? (dict["activeAsset"] as? String)
+        let symbol = (nestedDict["asset"] as? String)
+            ?? (nestedDict["symbol"] as? String)
+            ?? (nestedDict["activeAsset"] as? String)
+            ?? (topDict["asset"] as? String)
+            ?? (topDict["symbol"] as? String)
+            ?? (topDict["activeAsset"] as? String)
         if let symbol, !symbol.isEmpty {
             events.append(.activeChartSymbolChanged(symbol: symbol))
         }
 
-        let expiryTS = Self.asDouble(dict["time"] ?? dict["expiration"] ?? dict["closeTime"]) ?? 0
-        let duration = Self.asInt(dict["duration"] ?? dict["period"] ?? dict["timer"])
-        let modeRaw = (dict["mode"] as? String ?? dict["expiryMode"] as? String ?? "time").lowercased()
+        let expiryTS = Self.asDouble(
+            nestedDict["time"] ?? nestedDict["expiration"] ?? nestedDict["closeTime"]
+                ?? topDict["time"] ?? topDict["expiration"] ?? topDict["closeTime"]
+        ) ?? 0
+        let duration = Self.asInt(
+            nestedDict["duration"] ?? nestedDict["period"] ?? nestedDict["timer"]
+                ?? topDict["duration"] ?? topDict["period"] ?? topDict["timer"]
+        )
+        let modeRaw = (
+            nestedDict["mode"] as? String
+                ?? nestedDict["expiryMode"] as? String
+                ?? topDict["mode"] as? String
+                ?? topDict["expiryMode"] as? String
+                ?? "time"
+        ).lowercased()
         let expiryMode: ExpiryMode = modeRaw.contains("timer") ? .timer : .time
 
-        if let symbol, (expiryTS > 0 || duration != nil) {
+        if expiryTS > 0 || duration != nil {
             let normalizedTS = expiryTS > 1e12 ? expiryTS / 1000.0 : expiryTS
             events.append(
                 .uiSettingsApplied(
-                    symbol: symbol,
+                    symbol: symbol ?? "",
                     expiryTimestamp: normalizedTS,
                     expiryMode: expiryMode,
                     durationSeconds: duration
@@ -370,8 +514,11 @@ public actor QuotexFrameParser {
             return [.authRejected]
         }
         guard let dict = payload as? [String: Any] else { return [] }
+        let rawDemo = dict["isDemo"] ?? dict["demo"] ?? dict["is_demo"]
+        guard let isDemo = Self.asBool(rawDemo) else {
+            return []
+        }
         let ssid = (dict["session"] as? String) ?? (dict["ssid"] as? String) ?? ""
-        let isDemo = Self.asBool(dict["isDemo"]) ?? (Self.asInt(dict["isDemo"]) != 0)
         return [.authenticated(ssid: ssid, isDemo: isDemo)]
     }
 
@@ -383,7 +530,7 @@ public actor QuotexFrameParser {
         return [.balanceUpdated(liveBalance: live, demoBalance: demo, isDemoActive: isDemo)]
     }
 
-    private func parseHistoryChunk(_ payload: Any?) -> [QXPassiveEvent] {
+    private func parseHistoryChunk(_ payload: Any?, serverNowEpochSec: Double? = nil) -> [QXPassiveEvent] {
         guard let dict = payload as? [String: Any] else { return [] }
         guard let symbol = (dict["asset"] as? String) ?? (dict["symbol"] as? String), !symbol.isEmpty else {
             return []
@@ -392,34 +539,44 @@ public actor QuotexFrameParser {
         guard let timeframe = Timeframe(rawValue: periodSec) else {
             return []
         }
-        let index = Int64(Self.asDouble(dict["index"]) ?? 0)
+        let index = Self.asInt64(dict["index"]) ?? 0
 
-        let rawBars = (dict["candles"] as? [Any])
-            ?? (dict["history"] as? [Any])
-            ?? (dict["data"] as? [Any])
-            ?? []
+        // Prioritize non-empty arrays: (1) dict["data"], (2) dict["candles"], (3) dict["history"]
+        // so an empty candles: [] never shadows a populated dict["data"].
+        let candidateKeys = ["data", "candles", "history"]
+        var rawBars: [Any] = []
+        for key in candidateKeys {
+            if let arr = dict[key] as? [Any], !arr.isEmpty {
+                rawBars = arr
+                break
+            }
+        }
+        guard !rawBars.isEmpty else { return [] }
 
-        // First pass: extract numeric array rows to auto-detect [t, o, h, l, c] vs [t, o, c, h, l]
-        // at the chunk level across non-doji rows before decoding.
-        var arrayRows: [(ts: Double, v1: Double, v2: Double, v3: Double, v4: Double)] = []
+        let nowEpoch = serverNowEpochSec ?? Date().timeIntervalSince1970
+
+        // Pass 1: Extract 5/6-element candle rows and 2-element [timestamp, price] tick tuples
+        var arrayRows: [(ts: Double, v1: Double, v2: Double, v3: Double, v4: Double, tickCount: Int?)] = []
         arrayRows.reserveCapacity(rawBars.count)
+        var tickTuples: [(ts: Double, price: Double)] = []
 
         var scoreOHLC = 0
         var scoreOCHL = 0
         let eps = 1e-12
 
         for entry in rawBars {
-            if let arr = entry as? [Any], arr.count >= 5,
+            guard let arr = entry as? [Any] else { continue }
+            if arr.count >= 5,
                let ts = Self.asDouble(arr[0]),
                let v1 = Self.asDouble(arr[1]),
                let v2 = Self.asDouble(arr[2]),
                let v3 = Self.asDouble(arr[3]),
                let v4 = Self.asDouble(arr[4]),
-               ts.isFinite, v1.isFinite, v2.isFinite, v3.isFinite, v4.isFinite,
+               ts.isFinite, ts > 0, v1.isFinite, v2.isFinite, v3.isFinite, v4.isFinite,
                v1 > 0, v2 > 0, v3 > 0, v4 > 0
             {
-                arrayRows.append((ts, v1, v2, v3, v4))
-                // Score only non-doji rows where high/low/close differ meaningfully
+                let ticks: Int? = arr.count >= 6 ? Self.asInt(arr[5]).flatMap { $0 > 0 ? $0 : nil } : nil
+                arrayRows.append((ts, v1, v2, v3, v4, ticks))
                 let minV = min(v1, v2, v3, v4)
                 let maxV = max(v1, v2, v3, v4)
                 guard maxV - minV > eps else { continue }
@@ -436,18 +593,23 @@ public actor QuotexFrameParser {
                         scoreOCHL += 1
                     }
                 }
+            } else if arr.count == 2,
+                      let rawTS = Self.asDouble(arr[0]),
+                      let price = Self.asDouble(arr[1]),
+                      rawTS.isFinite, rawTS > 0, price.isFinite, price > 0
+            {
+                let normTS = rawTS > 1e12 ? rawTS / 1000.0 : rawTS
+                tickTuples.append((normTS, price))
             }
         }
 
         let useOHLCLayout = scoreOHLC > scoreOCHL
-        let nowEpoch = Date().timeIntervalSince1970
         var candles: [ClosedCandle] = []
         candles.reserveCapacity(rawBars.count)
 
         for row in arrayRows {
             let normTS = row.ts > 1e12 ? row.ts / 1000.0 : row.ts
-            // Only persist strictly closed bars
-            guard normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
+            guard normTS.isFinite, normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
 
             let open = row.v1
             let close: Double
@@ -474,11 +636,64 @@ public actor QuotexFrameParser {
                     low: realLow,
                     close: close,
                     payoutPct: nil,
-                    payoutSource: .syntheticFallback
+                    payoutSource: .syntheticFallback,
+                    tickCount: row.tickCount
                 )
             )
         }
 
+        // Bucket 2-element [timestamp, price] tick tuples into UTC-floored closed OHLC bars
+        if !tickTuples.isEmpty {
+            tickTuples.sort { $0.ts < $1.ts }
+            let periodD = Double(timeframe.rawValue)
+            var currentOpenTime: Double?
+            var openP = 0.0
+            var highP = 0.0
+            var lowP = 0.0
+            var closeP = 0.0
+            var tickCnt = 0
+
+            func flushBucketIfClosed() {
+                guard let ot = currentOpenTime, tickCnt > 0 else { return }
+                // Drop trailing forming bucket
+                guard ot + periodD <= nowEpoch else { return }
+                candles.append(
+                    ClosedCandle(
+                        symbol: symbol,
+                        timeframe: timeframe,
+                        openTime: ot,
+                        open: openP,
+                        high: max(openP, closeP, highP, lowP),
+                        low: min(openP, closeP, highP, lowP),
+                        close: closeP,
+                        payoutPct: nil,
+                        payoutSource: .syntheticFallback,
+                        tickCount: tickCnt
+                    )
+                )
+            }
+
+            for item in tickTuples {
+                let bucketOpen = floor(item.ts / periodD) * periodD
+                if let cur = currentOpenTime, abs(bucketOpen - cur) < 0.5 {
+                    highP = max(highP, item.price)
+                    lowP = min(lowP, item.price)
+                    closeP = item.price
+                    tickCnt += 1
+                } else {
+                    flushBucketIfClosed()
+                    currentOpenTime = bucketOpen
+                    openP = item.price
+                    highP = item.price
+                    lowP = item.price
+                    closeP = item.price
+                    tickCnt = 1
+                }
+            }
+            flushBucketIfClosed()
+        }
+
+        // Dictionary-format candle rows
         for entry in rawBars {
             if let obj = entry as? [String: Any],
                let ts = Self.asDouble(obj["time"] ?? obj["openTime"]),
@@ -486,10 +701,12 @@ public actor QuotexFrameParser {
                let high = Self.asDouble(obj["high"]),
                let low = Self.asDouble(obj["low"]),
                let close = Self.asDouble(obj["close"]),
-               ts.isFinite, open > 0, high > 0, low > 0, close > 0
+               ts.isFinite, ts > 0, open.isFinite, high.isFinite, low.isFinite, close.isFinite,
+               open > 0, high > 0, low > 0, close > 0
             {
                 let normTS = ts > 1e12 ? ts / 1000.0 : ts
                 guard normTS + Double(timeframe.rawValue) <= nowEpoch + 1.0 else { continue }
+                let ticks = Self.asInt(obj["ticks"] ?? obj["tickCount"]).flatMap { $0 > 0 ? $0 : nil }
                 candles.append(
                     ClosedCandle(
                         symbol: symbol,
@@ -500,7 +717,8 @@ public actor QuotexFrameParser {
                         low: min(open, close, high, low),
                         close: close,
                         payoutPct: nil,
-                        payoutSource: .syntheticFallback
+                        payoutSource: .syntheticFallback,
+                        tickCount: ticks
                     )
                 )
             }
@@ -518,7 +736,8 @@ public actor QuotexFrameParser {
             let orderID = Self.asStringID(dict["id"] ?? dict["orderId"] ?? dict["uid"]),
             let symbol = (dict["asset"] as? String) ?? (dict["symbol"] as? String),
             let stake = Self.asDouble(dict["amount"] ?? dict["stake"]),
-            let actionRaw = (dict["action"] as? String) ?? (dict["direction"] as? String)
+            let actionRaw = (dict["action"] as? String) ?? (dict["direction"] as? String),
+            stake.isFinite, stake > 0
         else {
             return [.parseAnomaly(eventName: "orders/opened", detail: "Missing required order fields")]
         }
@@ -560,7 +779,8 @@ public actor QuotexFrameParser {
         for dict in dicts {
             guard
                 let orderID = Self.asStringID(dict["id"] ?? dict["orderId"] ?? dict["uid"]),
-                let profit = Self.asDouble(dict["profit"] ?? dict["netProfit"])
+                let profit = Self.asDouble(dict["profit"] ?? dict["netProfit"]),
+                profit.isFinite
             else {
                 events.append(.parseAnomaly(eventName: "orders/close", detail: "Missing id/profit in orders/close"))
                 continue
@@ -598,31 +818,71 @@ public actor QuotexFrameParser {
     }
 
     private static func asDouble(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
+        if let d = value as? Double { return d.isFinite ? d : nil }
         if let i = value as? Int { return Double(i) }
-        if let n = value as? NSNumber { return n.doubleValue }
-        if let s = value as? String { return Double(s) }
+        if let i64 = value as? Int64 { return Double(i64) }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String, let d = Double(s), d.isFinite { return d }
         return nil
     }
 
     private static func asInt(_ value: Any?) -> Int? {
         if let i = value as? Int { return i }
-        if let d = value as? Double { return Int(d) }
-        if let n = value as? NSNumber { return n.intValue }
-        if let s = value as? String { return Int(s) }
+        if let d = value as? Double {
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return Int(d)
+        }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return Int(d)
+        }
+        if let s = value as? String {
+            if let i = Int(s) { return i }
+            if let d = Double(s), d.isFinite, d >= Double(Int.min), d < Double(Int.max) { return Int(d) }
+        }
+        return nil
+    }
+
+    private static func asInt64(_ value: Any?) -> Int64? {
+        if let i = value as? Int64 { return i }
+        if let i = value as? Int { return Int64(i) }
+        if let d = value as? Double {
+            guard d.isFinite, d >= Double(Int64.min), d < Double(Int64.max) else { return nil }
+            return Int64(d)
+        }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d >= Double(Int64.min), d < Double(Int64.max) else { return nil }
+            return Int64(d)
+        }
+        if let s = value as? String {
+            if let i = Int64(s) { return i }
+            if let d = Double(s), d.isFinite, d >= Double(Int64.min), d < Double(Int64.max) { return Int64(d) }
+        }
         return nil
     }
 
     private static func asBool(_ value: Any?) -> Bool? {
         if let b = value as? Bool { return b }
+        if let i = value as? Int {
+            if i == 0 { return false }
+            if i == 1 { return true }
+            return nil
+        }
         if let n = value as? NSNumber {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
-            let iv = n.intValue
-            if iv == 0 { return false }
-            if iv == 1 { return true }
+            let d = n.doubleValue
+            guard d.isFinite else { return nil }
+            if d == 0.0 { return false }
+            if d == 1.0 { return true }
+            return nil
         }
         if let s = value as? String {
-            let lower = s.lowercased()
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lower == "true" || lower == "1" { return true }
             if lower == "false" || lower == "0" { return false }
         }

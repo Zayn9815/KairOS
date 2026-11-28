@@ -11,7 +11,7 @@ public enum ActiveHUDDrawer: String, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
-// MARK: - Drawer 1: Confluence & Math Breakdown
+// MARK: - Drawer 1: Plain-English Signal Breakdown + Collapsed Advanced Quant Details
 
 @MainActor
 public struct ConfluenceMathDrawerView: View {
@@ -21,6 +21,7 @@ public struct ConfluenceMathDrawerView: View {
     public let onTriggerManualScan: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var showAdvancedQuant: Bool = false
 
     public init(
         orchestrator: SignalOrchestrator,
@@ -57,32 +58,18 @@ public struct ConfluenceMathDrawerView: View {
                 ScrollView {
                     VStack(spacing: 12) {
                         headerSummaryCard
-                        orthogonalConfirmationsCard
-                        if let diag = activeDiagnostics {
-                            marketTelemetryCard(diag)
-                            if let regime = diag.regime {
-                                quantRegimeCard(regime)
-                            }
-                            if diag.marketKind == .otc {
-                                otcShieldsCard(diag)
-                            }
-                        } else {
-                            ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-                                Text("Waiting for live ticks from your open Quotex chart...")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(palette.textSecondary.color)
-                            }
-                        }
+                        plainEnglishChecklistCard
+                        advancedQuantDisclosureCard
                     }
                     .padding(16)
                 }
             }
-            .navigationTitle("Confluence & Math")
+            .navigationTitle("Signal Details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if activeLocked != nil {
-                        Button("Reset") {
+                        Button("Dismiss") {
                             onResetSignal()
                             dismiss()
                         }
@@ -119,7 +106,7 @@ public struct ConfluenceMathDrawerView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     if let sig = activeLocked {
-                        Text(sig.direction == .call ? "LOCKED CALL ▲" : "LOCKED PUT ▼")
+                        Text(sig.direction == .call ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)")
                             .font(.system(size: 18, weight: .black, design: .rounded))
                             .foregroundStyle(tint)
                     } else {
@@ -132,24 +119,19 @@ public struct ConfluenceMathDrawerView: View {
                 }
 
                 if let sig = activeLocked {
-                    Text(sig.rationale.isEmpty ? "Locked anti-repaint setup" : sig.rationale)
+                    Text(sig.rationale.isEmpty ? "Locked trade setup for next candle" : sig.rationale)
                         .font(.system(size: 12))
                         .foregroundStyle(palette.textPrimary.color)
 
                     HStack(spacing: 8) {
-                        kvPill("Confluence", "\(sig.confluencePct)% (\(sig.tier.displayLabel))")
-                        kvPill("Safe-Margin", sig.safeMargin.badgeLabel)
+                        kvPill("Confidence", "\(sig.confluencePct)%")
+                        kvPill("Entry Zone", plainEnglishSafeMargin(sig.safeMargin))
                         kvPill("Expiry", sig.expiryHorizon.displayLabel)
                     }
 
                     HStack(spacing: 8) {
-                        kvPill(
-                            "Est. Win",
-                            sig.isDemoWarmupUncalibrated
-                                ? "Warmup \(sig.sampleCount)/30"
-                                : String(format: "%.1f%%", sig.estimatedWinRate * 100.0)
-                        )
-                        kvPill("Calibrated EV", String(format: "%+.2f%%", sig.expectedValue * 100.0))
+                        kvPill("Analysis", warmupTierLabel(sig.warmupTier))
+                        kvPill("Countdown", orchestrator.formattedExpiryCountdown(for: sig))
                         kvPill("Payout", "\(Int((sig.payoutDecimal * 100.0).rounded()))%")
                     }
                 } else {
@@ -158,8 +140,8 @@ public struct ConfluenceMathDrawerView: View {
                         .foregroundStyle(palette.textSecondary.color)
 
                     HStack(spacing: 8) {
+                        kvPill("History", "\(orchestrator.activeBarCount) bars")
                         kvPill("Timeframe", timeframeSelectionLabel)
-                        kvPill("Policy", orchestrator.recoveryPolicy == .singleSniper ? "Mode A Sniper" : "Mode B 1-Step")
                         kvPill("Min Payout", "\(Int((orchestrator.minPayoutRatio * 100.0).rounded()))%")
                     }
                 }
@@ -167,153 +149,223 @@ public struct ConfluenceMathDrawerView: View {
         }
     }
 
-    private var orthogonalConfirmationsCard: some View {
+    /// Plain-English 5-row checkmark checklist at the top of the drawer.
+    private var plainEnglishChecklistCard: some View {
         let items: [ConfirmationItem] = activeLocked?.confirmations
             ?? orchestrator.lastConfluenceEvaluation?.alignedItems
             ?? []
-        let effCount = activeLocked?.effectiveConfirmations
-            ?? orchestrator.lastConfluenceEvaluation?.effectiveConfirmations
-            ?? 0
-        let strongCount = activeLocked?.strongConfirmations
-            ?? orchestrator.lastConfluenceEvaluation?.strongConfirmations
-            ?? 0
+        let familiesPresent = Set(items.map(\.family))
+        let isSafetyClear: Bool = {
+            if orchestrator.healthState != .healthy { return false }
+            if orchestrator.activeNewsBlackout != nil { return false }
+            if case .blocked = orchestrator.armingState { return false }
+            if let eval = orchestrator.lastConfluenceEvaluation,
+               case .hardVeto = eval.noSignalReason
+            {
+                return false
+            }
+            return true
+        }()
+
+        let rows: [(title: String, detail: String, passed: Bool)] = [
+            (
+                "Trend Direction",
+                detailForFamilies([.macroStructure], in: items, fallback: "Checks overall chart trend alignment"),
+                familiesPresent.contains(.macroStructure)
+            ),
+            (
+                "Key Price Level",
+                detailForFamilies([.dynamicSRPsychology, .quantVolatility], in: items, fallback: "Checks support, resistance & band extremes"),
+                familiesPresent.contains(.dynamicSRPsychology) || familiesPresent.contains(.quantVolatility)
+            ),
+            (
+                "Momentum & Exhaustion",
+                detailForFamilies([.htfMomentum], in: items, fallback: "Checks higher-timeframe momentum agreement"),
+                familiesPresent.contains(.htfMomentum)
+            ),
+            (
+                "Candle Confirmation",
+                detailForFamilies([.microExhaustion, .quantVolatility], in: items, fallback: "Checks closing candle rejection or breakout"),
+                familiesPresent.contains(.microExhaustion) || familiesPresent.contains(.quantVolatility)
+            ),
+            (
+                "Market Safety Checks",
+                isSafetyClear ? "Payout, spread, news & anti-chop filters passed" : "A safety filter or risk rule is active",
+                isSafetyClear
+            ),
+        ]
+
+        let passedCount = rows.filter(\.passed).count
 
         return ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("5-Family Orthogonal Confluence")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    Text("Setup Checklist")
+                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
                         .foregroundStyle(palette.accent.color)
                     Spacer()
-                    Text("\(effCount) Aligned • \(strongCount) Strong")
+                    Text("\(passedCount) / 5 Passed")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(effCount >= 3 ? palette.bullish.color : palette.textSecondary.color)
+                        .foregroundStyle(passedCount >= 3 ? palette.bullish.color : palette.textSecondary.color)
                 }
 
-                if items.isEmpty {
-                    Text("Minimum 3 independent confirmation families (F1–F5) with zero opposing strong vetoes are required to lock a signal.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(palette.textSecondary.color)
-                } else {
-                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.bullish.color)
-                            Text(item.label)
-                                .font(.system(size: 12, weight: .medium))
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: row.passed ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(row.passed ? palette.bullish.color : palette.textSecondary.color.opacity(0.6))
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.title)
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
                                 .foregroundStyle(palette.textPrimary.color)
-                            Spacer()
+                            Text(row.detail)
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textSecondary.color)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        Spacer(minLength: 0)
                     }
                 }
             }
         }
     }
 
-    private func marketTelemetryCard(_ diag: PairLiveDiagnostics) -> some View {
+    /// Collapsed-by-default DisclosureGroup containing all institutional quant telemetry (Hurst, VR, CHOP, OU, EV, L5R, RTT).
+    private var advancedQuantDisclosureCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text(diag.displayName)
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                        .foregroundStyle(palette.textPrimary.color)
-                    Text(diag.marketKind.displayLabel)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(diag.marketKind == .otc ? palette.warning.color : palette.bullish.color)
-                    Spacer()
-                    Text(String(format: "%.5f", diag.lastPrice))
-                        .font(.system(size: 13, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.bullish.color)
-                }
-                Divider().overlay(palette.border.color)
-                kvRow("Tick Source", diag.tickSource.rawValue)
-                kvRow("Payout (Turbo / Std)", "\(Int(diag.turboPayoutPct.rounded()))% / \(Int(diag.standardPayoutPct.rounded()))%")
-                kvRow("Loaded History", "\(diag.barsCollectedM1) (1m) • \(diag.barsCollectedM5) (5m) / Target \(orchestrator.historyTargetBars)")
-                if let lat = orchestrator.tickLatencyMs {
-                    kvRow("Tick Latency", String(format: "%.0f ms", lat))
-                }
-                if let rtt = orchestrator.wsRttMs {
-                    kvRow("WS Ping RTT", String(format: "%.0f ms", rtt))
-                }
-                if let offset = orchestrator.serverClockOffsetMs {
-                    kvRow("Server Clock Offset", String(format: "%+.0f ms", offset))
-                }
-            }
-        }
-    }
+            DisclosureGroup(isExpanded: $showAdvancedQuant) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Divider().overlay(palette.border.color)
 
-    private func quantRegimeCard(_ regime: RegimeSnapshot) -> some View {
-        ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Quant Regime, Kalman & OU Half-Life")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    if let sig = activeLocked {
+                        Text("Statistical Calibration")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(palette.accent.color)
+                        kvRow(
+                            "Est. Win Rate",
+                            sig.isDemoWarmupUncalibrated
+                                ? "Warmup (N=\(sig.sampleCount)/30)"
+                                : String(format: "%.1f%%", sig.estimatedWinRate * 100.0)
+                        )
+                        kvRow("Calibrated EV", String(format: "%+.2f%%", sig.expectedValue * 100.0))
+                        kvRow("Effective / Strong Families", "\(sig.effectiveConfirmations)F / \(sig.strongConfirmations)S")
+                    }
+
+                    if let diag = activeDiagnostics {
+                        Text("Feed & Latency")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(palette.accent.color)
+                        kvRow("Pair", "\(diag.displayName) (\(diag.marketKind.displayLabel))")
+                        kvRow("Last Price", String(format: "%.5f", diag.lastPrice))
+                        kvRow("Tick Source", diag.tickSource.rawValue)
+                        kvRow("History Loaded", "\(diag.barsCollectedM1) (1m) • \(diag.barsCollectedM5) (5m) / \(orchestrator.historyTargetBars)")
+                        if let lat = orchestrator.tickLatencyMs {
+                            kvRow("Tick Latency", String(format: "%.0f ms", lat))
+                        }
+                        if let rtt = orchestrator.wsRttMs {
+                            kvRow("WS Ping RTT", String(format: "%.0f ms", rtt))
+                        }
+                        if let offset = orchestrator.serverClockOffsetMs {
+                            kvRow("Server Clock Offset", String(format: "%+.0f ms", offset))
+                        }
+
+                        if let regime = diag.regime {
+                            Divider().overlay(palette.border.color)
+                            HStack {
+                                Text("Regime, Kalman & OU Half-Life")
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(palette.accent.color)
+                                Spacer()
+                                InfoTipButton(topic: .regimeAndOU, iconSize: 13)
+                            }
+                            kvRow("Regime", regime.regime.rawValue.uppercased())
+                            kvRow("Warmup Tier", regime.warmupTier.rawValue.uppercased())
+                            kvRow("Hurst H(2)", String(format: "%.3f", regime.hurstH2))
+                            kvRow("Lo-MacKinlay VR(4) / Z*(4)", String(format: "%.3f / %+.2f", regime.varianceRatio4, regime.zStar4))
+                            kvRow("CHOP(14)", String(format: "%.1f", regime.chop14))
+                            kvRow("Pin-Risk Kill-Switch", regime.isPinRiskBlocked ? "BLOCKED (FLAT)" : "CLEAR")
+                            kvRow("OU Half-Life", regime.ouHalfLifeBars.map { String(format: "%.2f bars", $0) } ?? "N/A")
+                            kvRow("UTC Session", regime.session.rawValue)
+                        }
+
+                        if diag.marketKind == .otc {
+                            Divider().overlay(palette.border.color)
+                            Text("OTC Shields")
+                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(palette.warning.color)
+                            if let toxic = diag.toxicReading {
+                                kvRow("Toxic Score", String(format: "%.0f / 100 (%@)", toxic.score, toxic.band.rawValue.uppercased()))
+                                kvRow("Last-5s Reversals (L5R)", String(format: "%.1f%%", toxic.l5rRate * 100.0))
+                                kvRow("Wick-to-Body Ratio", String(format: "%.2f", toxic.wickBodyRatio))
+                                kvRow("5-pt Payout Drop Guard", toxic.payoutCompressionOverrideActive ? "ACTIVE" : "Clear")
+                            }
+                            if let crowd = diag.crowdTrapReading {
+                                kvRow("Retail CALL Herd", crowd.crowdCallRatio.map { String(format: "%.0f%%", $0 * 100.0) } ?? "Waiting")
+                                kvRow("Crowd Herd Veto (>70%)", (crowd.isSentimentVetoedForCall || crowd.isSentimentVetoedForPut) ? "ACTIVE" : "Clear")
+                                kvRow("Round-Number Pin Guard", crowd.isRoundNumberPinRisk ? "Sweep Reclaim Required" : "Clear")
+                            }
+                        }
+                    } else {
+                        Text("Waiting for live quotes from your open Quotex chart...")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.textSecondary.color)
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "function")
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(palette.accent.color)
+                    Text("Advanced Quant Details")
+                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(palette.textPrimary.color)
                     Spacer()
-                    InfoTipButton(topic: .regimeAndOU)
                 }
-                kvRow("Regime", regime.regime.rawValue.uppercased())
-                kvRow("Hurst H(2)", String(format: "%.3f", regime.hurstH2))
-                kvRow("Lo-MacKinlay VR(4) / Z*(4)", String(format: "%.3f / %+.2f", regime.varianceRatio4, regime.zStar4))
-                kvRow("CHOP(14)", String(format: "%.1f", regime.chop14))
-                HStack {
-                    Text("Pin-Risk Kill-Switch")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.textSecondary.color)
-                    InfoTipButton(topic: .pinRisk, iconSize: 13)
-                    Spacer()
-                    Text(regime.isPinRiskBlocked ? "BLOCKED (FLAT)" : "CLEAR")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(regime.isPinRiskBlocked ? palette.bearish.color : palette.bullish.color)
-                }
-                kvRow("OU Half-Life", regime.ouHalfLifeBars.map { String(format: "%.2f bars", $0) } ?? "N/A")
-                kvRow("UTC Session", regime.session.rawValue)
             }
+            .tint(palette.accent.color)
         }
     }
 
-    private func otcShieldsCard(_ diag: PairLiveDiagnostics) -> some View {
-        ArcticGlassCard(cornerRadius: 18, thermalState: thermalState) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("OTC Toxic Radar & Crowd-Trap Shield")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(palette.warning.color)
-                    Spacer()
-                    InfoTipButton(topic: .toxicRadar)
-                    InfoTipButton(topic: .crowdTrap)
-                }
-                if let toxic = diag.toxicReading {
-                    kvRow("Toxic Score", String(format: "%.0f / 100 (%@)", toxic.score, toxic.band.rawValue.uppercased()))
-                    kvRow("Last-5s Reversals (L5R)", String(format: "%.1f%%", toxic.l5rRate * 100.0))
-                    kvRow("Wick-to-Body Ratio", String(format: "%.2f", toxic.wickBodyRatio))
-                    kvRow("5-pt Payout Drop Guard", toxic.payoutCompressionOverrideActive ? "ACTIVE (AUTO-SKIP)" : "Clear")
-                } else {
-                    Text("Toxic Radar activates once 25 closed candles are built.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.textSecondary.color)
-                }
-                if let crowd = diag.crowdTrapReading {
-                    kvRow("Retail CALL Herd", crowd.crowdCallRatio.map { String(format: "%.0f%%", $0 * 100.0) } ?? "Waiting for depth")
-                    kvRow("Crowd Herd Veto (>70%)", (crowd.isSentimentVetoedForCall || crowd.isSentimentVetoedForPut) ? "ACTIVE" : "Clear")
-                    kvRow(".000/.500 Round Pin Guard", crowd.isRoundNumberPinRisk ? "Sweep Reclaim Required" : "Clear")
-                }
-            }
+    private func detailForFamilies(
+        _ families: [ConfirmationFamily],
+        in items: [ConfirmationItem],
+        fallback: String
+    ) -> String {
+        let matched = items.filter { families.contains($0.family) }
+        if matched.isEmpty { return fallback }
+        return matched.map(\.label).joined(separator: " • ")
+    }
+
+    private func plainEnglishSafeMargin(_ state: SafeMarginState) -> String {
+        switch state {
+        case .optimal: return "Good Entry Zone"
+        case .marginal: return "Wait for Pullback"
+        case .doNotChase: return "Too Late — Skip"
+        case .deepPullbackCaution: return "Deep Pullback"
+        case .closingSoon, .cutoffLocked, .expiredWaitNext: return "Closing Soon"
+        case .invalidated: return "Setup Broken"
+        }
+    }
+
+    private func warmupTierLabel(_ tier: WarmupTier) -> String {
+        switch tier {
+        case .cold: return "Warming Up"
+        case .fastStart: return "Quick Scan"
+        case .standard: return "Standard"
+        case .fullQuant: return "Full Analysis"
         }
     }
 
     private var stateHeadline: String {
         switch orchestrator.armingState {
-        case .noSignalFound: return "NO SIGNAL FOUND"
-        case .blocked: return "SIGNAL BLOCKED"
-        case .loadingHistory(let l, let t): return "LOADING HISTORY (\(l)/\(t))"
-        case .autoScrolling(let a): return "AUTO-SCROLLING (#\(a))"
-        case .manualScrollRequired(let l, let t): return "MANUAL SCROLL (\(l)/\(t))"
-        case .scanningPhase(let p): return p.displayLabel.uppercased()
-        case .disciplineTelemetryOnly: return "DISCIPLINE MODE"
+        case .noSignalFound: return "WAIT — NO SETUP"
+        case .blocked, .disciplineTelemetryOnly: return "PAUSED — SAFETY GUARD"
+        case .loadingHistory, .autoScrolling: return "LOADING HISTORY"
+        case .manualScrollRequired: return "MORE HISTORY NEEDED"
+        case .scanningPhase: return "SCANNING CHART"
         case .idle: return "READY TO SCAN"
         default: return "SCANNING"
         }
@@ -324,8 +376,8 @@ public struct ConfluenceMathDrawerView: View {
         case .noSignalFound(let reason): return reason.displayLabel
         case .blocked(let reason): return reason.displayLabel
         case .disciplineTelemetryOnly(let reason): return reason
-        case .manualScrollRequired(let l, let t): return "Drag chart left to load \(max(0, t - l)) more closed candles."
-        default: return "Awaiting closed-bar 5-family orthogonal confluence lock."
+        case .manualScrollRequired(let l, let t): return "Tap Load History or drag chart left (\(l)/\(t) bars)."
+        default: return "Waiting for at least 3 independent setup checks to agree."
         }
     }
 
@@ -355,24 +407,24 @@ public struct ConfluenceMathDrawerView: View {
     private func kvRow(_ key: String, _ value: String) -> some View {
         HStack {
             Text(key)
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(palette.textSecondary.color)
             Spacer()
             Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(palette.textPrimary.color)
         }
     }
 }
 
-// MARK: - Drawer 2: Multi-Pair Session Radar + Auto-Verified Win/Loss Audit Log
+// MARK: - Drawer 2: Multi-Pair Session Radar (Bound Directly to `orchestrator.radarEntries`) + Audit Log
 
 @MainActor
 public struct RadarAndAuditDrawerView: View {
     public enum Segment: String, CaseIterable, Identifiable {
-        case radar = "Session Radar"
-        case audit = "Audit Log"
+        case radar = "Pair Radar"
+        case audit = "Trade Log"
         public var id: String { rawValue }
     }
 
@@ -396,19 +448,26 @@ public struct RadarAndAuditDrawerView: View {
     private var orchestrator: SignalOrchestrator { container.orchestrator }
     private var thermalState: ProcessInfo.ThermalState { container.thermalMonitor.policy.state }
 
-    private var rankedInstruments: [InstrumentInfo] {
-        let minPct = orchestrator.minPayoutRatio * 100.0
+    /// Primary binding to `orchestrator.radarEntries` with instant fallback if catalog hasn't scored yet.
+    private var displayedRadarEntries: [PairRadarEntry] {
+        if !orchestrator.radarEntries.isEmpty {
+            return orchestrator.radarEntries
+        }
         return orchestrator.instrumentsBySymbol.values
             .filter(\.isOpen)
-            .sorted { lhs, rhs in
-                let lhsHasDiag = orchestrator.diagnosticsBySymbol[lhs.symbol] != nil
-                let rhsHasDiag = orchestrator.diagnosticsBySymbol[rhs.symbol] != nil
-                if lhsHasDiag != rhsHasDiag { return lhsHasDiag }
-                let lhsMeets = lhs.turboPayoutPct >= minPct
-                let rhsMeets = rhs.turboPayoutPct >= minPct
-                if lhsMeets != rhsMeets { return lhsMeets }
-                if lhs.turboPayoutPct != rhs.turboPayoutPct { return lhs.turboPayoutPct > rhs.turboPayoutPct }
-                return lhs.displayName < rhs.displayName
+            .sorted { $0.turboPayoutPct > $1.turboPayoutPct }
+            .map { inst in
+                PairRadarEntry(
+                    symbol: inst.symbol,
+                    displayName: inst.displayName,
+                    marketKind: inst.marketKind,
+                    freshnessTier: .payoutOnlyUnscanned,
+                    isOpen: inst.isOpen,
+                    payoutPct: inst.turboPayoutPct,
+                    pairQualityScore: nil,
+                    qualityBand: .unscanned,
+                    rankScore: inst.turboPayoutPct
+                )
             }
     }
 
@@ -458,13 +517,14 @@ public struct RadarAndAuditDrawerView: View {
 
     @ViewBuilder
     private var radarContent: some View {
+        let scoredCount = displayedRadarEntries.filter { $0.pairQualityScore != nil }.count
         ArcticGlassCard(cornerRadius: 16, thermalState: thermalState) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Multi-Pair Session Radar")
+                    Text("Pair Quality Radar")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundStyle(palette.textPrimary.color)
-                    Text("\(orchestrator.radarEntries.count) scored • \(rankedInstruments.count) open pairs • Floor \(Int((orchestrator.minPayoutRatio * 100.0).rounded()))%")
+                    Text("\(scoredCount) scored • \(displayedRadarEntries.count) open pairs • Min \(Int((orchestrator.minPayoutRatio * 100.0).rounded()))%")
                         .font(.system(size: 11, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(palette.textSecondary.color)
@@ -483,17 +543,17 @@ public struct RadarAndAuditDrawerView: View {
             }
         }
 
-        if rankedInstruments.isEmpty {
+        if displayedRadarEntries.isEmpty {
             ArcticGlassCard(cornerRadius: 16, thermalState: thermalState) {
-                Text("Open Quotex on the Deck to populate live & OTC payout feeds for the Multi-Pair Session Radar.")
+                Text("Open Quotex on the Deck to load live and OTC pairs into the Pair Radar.")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.textSecondary.color)
             }
         } else {
-            ForEach(rankedInstruments.prefix(25)) { inst in
-                let diag = orchestrator.diagnosticsBySymbol[inst.symbol]
-                let isActive = inst.symbol == orchestrator.activeChartSymbol
-                let payoutCol = payoutColor(for: inst.turboPayoutPct)
+            ForEach(displayedRadarEntries.prefix(30)) { entry in
+                let isActive = entry.symbol == orchestrator.activeChartSymbol
+                let payoutCol = payoutColor(for: entry.payoutPct)
+                let (badgeLabel, badgeColor) = qualityBadge(for: entry.pairQualityScore)
 
                 ArcticGlassCard(
                     cornerRadius: 15,
@@ -501,49 +561,48 @@ public struct RadarAndAuditDrawerView: View {
                     accentBorder: isActive ? palette.accent.color : nil
                 ) {
                     HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(inst.displayName)
+                                Text(entry.displayName)
                                     .font(.system(size: 13.5, weight: .bold, design: .rounded))
                                     .foregroundStyle(palette.textPrimary.color)
-                                Text(inst.marketKind.displayLabel)
+                                Text(entry.marketKind.displayLabel)
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(inst.marketKind == .otc ? palette.warning.color : palette.bullish.color)
+                                    .foregroundStyle(entry.marketKind == .otc ? palette.warning.color : palette.bullish.color)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
                                     .background(Capsule().fill(palette.flatThermalSurface.color))
                                 if isActive {
-                                    Text("ACTIVE")
+                                    Text("ON CHART")
                                         .font(.system(size: 8.5, weight: .black, design: .monospaced))
                                         .foregroundStyle(palette.accent.color)
                                 }
                             }
 
                             HStack(spacing: 8) {
-                                Text("Payout \(Int(inst.turboPayoutPct.rounded()))%")
+                                Text(badgeLabel)
+                                    .font(.system(size: 9.5, weight: .black, design: .rounded))
+                                    .foregroundStyle(badgeColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(badgeColor.opacity(0.16)))
+
+                                if let score = entry.pairQualityScore {
+                                    Text("Score \(score)")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.textPrimary.color)
+                                }
+
+                                Text("\(Int(entry.payoutPct.rounded()))%")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(payoutCol)
 
-                                if let diag {
-                                    Text("\(diag.barsCollectedM1) bars")
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                if entry.barsLoaded > 0 {
+                                    Text("\(entry.barsLoaded) bars")
+                                        .font(.system(size: 10, design: .monospaced))
                                         .monospacedDigit()
-                                        .foregroundStyle(palette.textSecondary.color)
-                                    if let regime = diag.regime {
-                                        Text(regime.regime.rawValue.uppercased())
-                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(palette.accent.color)
-                                    }
-                                    if let toxic = diag.toxicReading {
-                                        Text("Toxic \(Int(toxic.score.rounded()))")
-                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                            .monospacedDigit()
-                                            .foregroundStyle(toxic.score >= 65 ? palette.bearish.color : palette.textSecondary.color)
-                                    }
-                                } else {
-                                    Text("Catalog")
-                                        .font(.system(size: 10.5))
                                         .foregroundStyle(palette.textSecondary.color)
                                 }
                             }
@@ -553,11 +612,11 @@ public struct RadarAndAuditDrawerView: View {
 
                         Button {
                             Task {
-                                await orchestrator.switchChartToAsset(symbol: inst.symbol)
+                                await orchestrator.switchChartToAsset(symbol: entry.symbol)
                                 dismiss()
                             }
                         } label: {
-                            Text(isActive ? "On Chart" : "Open")
+                            Text(isActive ? "Active" : "Switch")
                                 .font(.system(size: 11, weight: .bold, design: .rounded))
                                 .foregroundStyle(isActive ? palette.textSecondary.color : palette.onAccentText.color)
                                 .padding(.horizontal, 12)
@@ -574,12 +633,26 @@ public struct RadarAndAuditDrawerView: View {
         }
     }
 
+    /// Plain-English Pair Quality bands: Best Pair (75–100), Watch (50–74), Avoid (< 50).
+    private func qualityBadge(for score: Int?) -> (String, Color) {
+        guard let score else {
+            return ("Tap to Scan", palette.textSecondary.color)
+        }
+        if score >= 75 {
+            return ("Best Pair", palette.bullish.color)
+        }
+        if score >= 50 {
+            return ("Watch", palette.warning.color)
+        }
+        return ("Avoid", palette.bearish.color)
+    }
+
     @ViewBuilder
     private var auditLogContent: some View {
         ArcticGlassCard(cornerRadius: 16, thermalState: thermalState) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(orchestrator.isDemoAccount ? "Demo Audit Summary" : "Real Audit Summary")
+                    Text(orchestrator.isDemoAccount ? "Demo Session Summary" : "Real Session Summary")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundStyle(palette.textPrimary.color)
                     Spacer()
@@ -599,10 +672,10 @@ public struct RadarAndAuditDrawerView: View {
                     "Account Balance",
                     String(format: "$%.2f", orchestrator.isDemoAccount ? orchestrator.demoBalance : orchestrator.liveBalance)
                 )
-                auditRow("Recovery Policy", orchestrator.recoveryPolicy == .singleSniper ? "Mode A • Single Sniper" : "Mode B • 1-Step Recovery")
-                auditRow("Risk Guard State", riskStateSummary)
-                auditRow("Recorded Passive Fills", "\(activeFillCount)")
-                auditRow("Shadow Signals Graded", "\(shadowSignalCount)")
+                auditRow("Staking Mode", orchestrator.recoveryPolicy == .singleSniper ? "Mode A • Safe Flat Stake" : "Mode B • 1-Step Recovery")
+                auditRow("Safety Guard", riskStateSummary)
+                auditRow("Recorded Trades", "\(activeFillCount)")
+                auditRow("Tracked Signals", "\(shadowSignalCount)")
             }
         }
 
@@ -612,7 +685,7 @@ public struct RadarAndAuditDrawerView: View {
 
         if evaluatedDiagnostics.isEmpty {
             ArcticGlassCard(cornerRadius: 16, thermalState: thermalState) {
-                Text("Auto-verified win/loss shadow outcomes appear here as locked signals reach expiry.")
+                Text("Auto-verified win/loss signal results appear here as locked signals finish.")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.textSecondary.color)
             }
@@ -623,7 +696,7 @@ public struct RadarAndAuditDrawerView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(cand.direction == .call ? "CALL ▲" : "PUT ▼")
+                                    Text(cand.direction == .call ? "BUY ▲" : "SELL ▼")
                                         .font(.system(size: 10.5, weight: .black, design: .rounded))
                                         .foregroundStyle(cand.direction == .call ? palette.bullish.color : palette.bearish.color)
                                     Text(diag.displayName)
@@ -635,10 +708,9 @@ public struct RadarAndAuditDrawerView: View {
                                 }
                                 Text(
                                     String(
-                                        format: "Win %.0f%% (N=%d) • EV %+.2f%% • Payout %d%%",
+                                        format: "Win %.0f%% (N=%d) • Payout %d%%",
                                         (cand.rollingBucketWinRate ?? cand.calibratedWinProb) * 100.0,
                                         cand.rollingBucketSampleCount,
-                                        cand.expectedValue * 100.0,
                                         Int((cand.payoutDecimal * 100.0).rounded())
                                     )
                                 )
@@ -647,7 +719,7 @@ public struct RadarAndAuditDrawerView: View {
                                 .foregroundStyle(palette.textSecondary.color)
                             }
                             Spacer()
-                            Text(cand.isShadowOnly ? "SHADOW" : "LIVE")
+                            Text(cand.isShadowOnly ? "TRACKING" : "ACTIVE")
                                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
                                 .foregroundStyle(cand.isShadowOnly ? palette.warning.color : palette.bullish.color)
                         }
@@ -664,13 +736,13 @@ public struct RadarAndAuditDrawerView: View {
         case .cautionHalfSize(let frac, _):
             return String(format: "Caution Half-Size (%.1f%%)", frac * 100.0)
         case .recoveryStep1Active(let frac, let mult, _, let sym):
-            return String(format: "Step-1 Recovery %.2fx (%.1f%% • %@)", mult, frac * 100.0, sym)
-        case .cooldownLocked(let anchor):
-            return "Cooldown (\(anchor.reason.rawValue))"
-        case .dailyStopLocked(let anchor):
-            return "Daily Stop (\(anchor.reason.rawValue))"
-        case .dailyProfitLocked(let anchor):
-            return "Profit Lock (\(anchor.reason.rawValue))"
+            return String(format: "1-Step Recovery %.2fx (%.1f%% • %@)", mult, frac * 100.0, sym)
+        case .cooldownLocked:
+            return "Cooldown Pause Active"
+        case .dailyStopLocked:
+            return "Daily Loss Limit Reached"
+        case .dailyProfitLocked:
+            return "Daily Profit Goal Locked"
         }
     }
 

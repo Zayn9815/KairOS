@@ -10,8 +10,8 @@ public enum HUDDockPosition: String, Sendable, Equatable {
 /// Layout & Hit-Testing Invariants:
 /// - ZERO background fill, ZERO `.contentShape`, and ZERO gestures on the root `VStack`,
 ///   guaranteeing `78%–86%` unobstructed Quotex chart visibility and full pass-through touch delivery.
-/// - `AdaptiveHudContainer` / `.adaptiveHudChrome` attach strictly to the individual Control Bar pill
-///   (`52pt` bar / `48pt` orb) and `SignalDecisionCardView` pill.
+/// - Compact `48pt` 5-control bar (`>= 44x44pt` hit targets, 375pt iPhone-safe) + ONE `24pt`
+///   priority alert slot (`Signals Disabled > Risk Lock > News Blackout > Expiry Drift > PiP Toast`).
 /// - Dock top/bottom position persists strictly via `MarketDataStore` (`AppMetaKey.hudDockPosition`).
 @MainActor
 public struct FloatingHUDOverlayView: View {
@@ -26,7 +26,6 @@ public struct FloatingHUDOverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockPosition: HUDDockPosition = .top
     @State private var isOrbCollapsed: Bool = false
-    @State private var autoScanEnabled: Bool = true
     @State private var pipToastMessage: String?
     @State private var didLoadDockPosition: Bool = false
 
@@ -88,19 +87,45 @@ public struct FloatingHUDOverlayView: View {
         }
     }
 
+    private var historyPillLabel: String {
+        if orchestrator.isLoadingHistory {
+            return "Loading"
+        }
+        if orchestrator.activeBarCount >= 200 {
+            return "200+"
+        }
+        if orchestrator.activeBarCount > 0 {
+            return "\(orchestrator.activeBarCount)"
+        }
+        return "History"
+    }
+
+    private var historyPillColor: Color {
+        if orchestrator.isLoadingHistory {
+            return palette.warning.color
+        }
+        if orchestrator.activeBarCount >= 200 {
+            return palette.bullish.color
+        }
+        if orchestrator.activeBarCount >= orchestrator.fastStartMinBars {
+            return palette.accent.color
+        }
+        return palette.textSecondary.color
+    }
+
     public var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 5) {
             if dockPosition == .top {
                 dockableControlCluster
                 if !isOrbCollapsed {
                     decisionCardCluster
-                    compactAlertStrip
+                    singlePriorityAlertSlot
                 }
                 Spacer(minLength: 0)
             } else {
                 Spacer(minLength: 0)
                 if !isOrbCollapsed {
-                    compactAlertStrip
+                    singlePriorityAlertSlot
                     decisionCardCluster
                 }
                 dockableControlCluster
@@ -119,7 +144,7 @@ public struct FloatingHUDOverlayView: View {
         }
     }
 
-    // MARK: - Dockable Control Bar (52pt Pill / 48pt Orb, Long-Press Top/Bottom Flip)
+    // MARK: - Compact 48pt 5-Control Bar / 48pt Orb (Zero Bar-Wide Long-Press)
 
     @ViewBuilder
     private var dockableControlCluster: some View {
@@ -149,12 +174,12 @@ public struct FloatingHUDOverlayView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(palette.webViewScrim.color)
+                        .fill(palette.usesBlur ? palette.webViewScrim.color : Color.black)
                     VStack(spacing: 1) {
                         Image(systemName: "waveform.path.ecg")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(tint)
-                        Text(String(format: "%02ds", orchestrator.candleCountdownSeconds))
+                        Text(orchestrator.formattedExpiryCountdown(for: orchestrator.lockedSignal))
                             .font(.system(size: 9, weight: .black, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.textPrimary.color)
@@ -169,105 +194,125 @@ public struct FloatingHUDOverlayView: View {
                 )
             }
             .buttonStyle(.plain)
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                    flipDockPosition()
-                }
-            )
-            .accessibilityLabel("Expand KairOS HUD Orb (Long-press to flip top or bottom)")
+            .accessibilityLabel("Expand KairOS HUD")
         }
     }
 
     private var controlBarPill: some View {
         let tint = bridgeController.isConnected ? palette.accent.color : palette.warning.color
+        let barBackground: Color = palette.usesBlur ? palette.webViewScrim.color : Color.black
 
-        return AdaptiveHudContainer(thermalState: thermalPolicy.state, spacing: 6) {
-            HStack(spacing: 6) {
-                // 1. Manual Scan Trigger (>= 44x44pt)
+        return AdaptiveHudContainer(thermalState: thermalPolicy.state, spacing: 4) {
+            HStack(spacing: 4) {
+                // 1. 1-Tap Scan CTA (>= 44x44pt)
                 Button {
                     Task { await orchestrator.triggerManualScan() }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                         Text("Scan")
-                            .font(.system(size: 11.5, weight: .black, design: .rounded))
+                            .font(.system(size: 11, weight: .black, design: .rounded))
                     }
                     .foregroundStyle(palette.onAccentText.color)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(Capsule().fill(palette.bullishAccentGradient))
+                    .background(
+                        Capsule()
+                            .fill(palette.bullishAccentGradient)
+                            .padding(.vertical, 5)
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Manual Scan Active Chart")
+                .accessibilityLabel("Scan Active Chart")
 
-                // 2. Auto-Scan Toggle (>= 44x44pt hit area)
+                // 2. 1-Tap History Pill (History / Loading / 200+) (>= 44x44pt)
                 Button {
-                    autoScanEnabled.toggle()
-                    let targetMode: ScanMode = autoScanEnabled ? .focus : .watchlist
-                    Task { await orchestrator.setScanMode(targetMode) }
+                    if orchestrator.isLoadingHistory {
+                        orchestrator.stopHistoryLoad()
+                    } else {
+                        orchestrator.triggerManualHistoryLoad()
+                    }
                 } label: {
                     HStack(spacing: 3) {
-                        Circle()
-                            .fill(autoScanEnabled ? palette.bullish.color : palette.neutral.color)
-                            .frame(width: 6, height: 6)
-                        Text(autoScanEnabled ? "AUTO" : "MAN")
+                        if orchestrator.isLoadingHistory {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                                .tint(palette.warning.color)
+                        } else {
+                            Image(systemName: orchestrator.activeBarCount >= 200 ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(historyPillColor)
+                        }
+                        Text(historyPillLabel)
                             .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                            .foregroundStyle(autoScanEnabled ? palette.bullish.color : palette.textSecondary.color)
+                            .monospacedDigit()
+                            .foregroundStyle(historyPillColor)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 6)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Toggle Auto Scan")
+                .accessibilityLabel(orchestrator.isLoadingHistory ? "Stop Loading Chart History" : "Load Chart History")
 
-                // 3. Timeframe / Expiry Menu (Auto | 5s | 30s | 1m | 2m | 3m | 5m)
+                // 3. Timeframe Menu (Auto + timeframes with 5s/30s tagged Manual Only) (>= 44x44pt)
                 Menu {
-                    Button("Auto (Synced)") {
+                    Button {
                         Task { await orchestrator.setScanTimeframeSelection(.auto) }
+                    } label: {
+                        Label("Auto (Chart Synced)", systemImage: orchestrator.scanTimeframeSelection == .auto ? "checkmark" : "sparkles")
                     }
                     Divider()
                     ForEach([Timeframe.s5, .s30, .m1, .m2, .m3, .m5], id: \.self) { tf in
-                        Button(tf.isUltraShortManualOnly ? "\(tf.displayLabel) (Manual Spot)" : tf.displayLabel) {
+                        Button {
                             Task { await orchestrator.setScanTimeframeSelection(.manual(tf)) }
+                        } label: {
+                            let label = tf.isUltraShortManualOnly ? "\(tf.displayLabel) (Manual Only)" : tf.displayLabel
+                            if case .manual(let current) = orchestrator.scanTimeframeSelection, current == tf {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2) {
                         Text(timeframeMenuLabel)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .monospacedDigit()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                     }
                     .foregroundStyle(palette.textPrimary.color)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 7)
                     .frame(minWidth: 44, minHeight: 44)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(palette.flatThermalSurface.color.opacity(0.9))
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(palette.flatThermalSurface.color.opacity(0.92))
                             .padding(.vertical, 8)
                     )
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Select Scan Timeframe")
 
-                // 4. LIVE / OTC Badge + Payout % Pill
-                VStack(alignment: .leading, spacing: 1) {
+                // 4. LIVE / OTC + Payout % Pill
+                VStack(alignment: .leading, spacing: 0) {
                     Text(marketKindBadge.displayLabel)
-                        .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                        .font(.system(size: 8, weight: .black, design: .monospaced))
                         .foregroundStyle(marketKindBadge == .otc ? palette.warning.color : palette.bullish.color)
                     Text(currentPayoutPct > 0 ? "\(Int(currentPayoutPct.rounded()))%" : "—%")
-                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .black, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(payoutPillColor)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 3)
 
-                Spacer(minLength: 2)
+                Spacer(minLength: 0)
 
-                // 5. Drawer 2 (Radar & Audit) Button (>= 44x44pt)
+                // 5a. Pair Radar Button (>= 44x44pt)
                 Button {
                     onOpenDrawer(.radarAndAuditLog)
                 } label: {
@@ -278,19 +323,44 @@ public struct FloatingHUDOverlayView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Open Multi-Pair Radar and Audit Log")
+                .accessibilityLabel("Open Pair Radar")
 
-                // 6. Workspace Menu (Tabs + PiP + Orb Collapse + Dock Flip) + Drawer 3 Settings
+                // 5b. Overflow Menu (Auto-Scan, Scan Scope, Settings, Details, PiP, Dock, Orb) (>= 44x44pt)
                 Menu {
+                    Button {
+                        let next = !orchestrator.autoScanEnabled
+                        Task { await orchestrator.setAutoScanEnabled(next) }
+                    } label: {
+                        Label(
+                            orchestrator.autoScanEnabled ? "Auto-Scan: ON" : "Auto-Scan: OFF",
+                            systemImage: orchestrator.autoScanEnabled ? "checkmark.circle.fill" : "pause.circle"
+                        )
+                    }
+
+                    Menu("Scan Scope: \(orchestrator.scanMode == .focus ? "Active Chart" : "Watchlist")") {
+                        Button {
+                            Task { await orchestrator.setScanMode(.focus) }
+                        } label: {
+                            Label("Active Chart", systemImage: orchestrator.scanMode == .focus ? "checkmark" : "scope")
+                        }
+                        Button {
+                            Task { await orchestrator.setScanMode(.watchlist) }
+                        } label: {
+                            Label("Watchlist (Up to 5 Pairs)", systemImage: orchestrator.scanMode == .watchlist ? "checkmark" : "list.bullet")
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        onOpenDrawer(.confluenceBreakdown)
+                    } label: {
+                        Label("Signal Details", systemImage: "waveform.path.ecg")
+                    }
                     Button {
                         onOpenDrawer(.settings)
                     } label: {
                         Label("Settings & Themes", systemImage: "slider.horizontal.3")
-                    }
-                    Button {
-                        onOpenDrawer(.confluenceBreakdown)
-                    } label: {
-                        Label("Confluence & Math", systemImage: "waveform.path.ecg")
                     }
                     Button {
                         togglePiP()
@@ -300,7 +370,9 @@ public struct FloatingHUDOverlayView: View {
                             systemImage: pipCoordinator.isPiPActive ? "pip.exit" : "pip.enter"
                         )
                     }
+
                     Divider()
+
                     Button {
                         onSelectTab(.scanner)
                     } label: {
@@ -316,7 +388,9 @@ public struct FloatingHUDOverlayView: View {
                     } label: {
                         Label("Ledger & Risk Tab", systemImage: KairosTab.ledger.systemImage)
                     }
+
                     Divider()
+
                     Button {
                         flipDockPosition()
                     } label: {
@@ -330,37 +404,32 @@ public struct FloatingHUDOverlayView: View {
                             isOrbCollapsed = true
                         }
                     } label: {
-                        Label("Collapse to 48pt Orb", systemImage: "circle.dashed")
+                        Label("Minimize to Orb", systemImage: "circle.dashed")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle.fill")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(palette.textPrimary.color)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("KairOS Menu and Settings")
+                .accessibilityLabel("More HUD Options")
             }
-            .padding(.horizontal, 6)
-            .frame(height: 52)
+            .padding(.horizontal, 5)
+            .frame(height: 48)
             .background(
-                Capsule().fill(palette.webViewScrim.color)
+                Capsule().fill(barBackground)
             )
             .adaptiveHudChrome(
                 thermalState: thermalPolicy.state,
-                cornerRadius: 26,
+                cornerRadius: 24,
                 tint: tint,
                 dashedBorderColor: orchestrator.isDemoAccount ? palette.warning.color : nil
-            )
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                    flipDockPosition()
-                }
             )
         }
     }
 
-    // MARK: - Decision Card & Compact Alerts
+    // MARK: - Decision Card & Single 24pt Priority Alert Slot
 
     private var decisionCardCluster: some View {
         SignalDecisionCardView(
@@ -371,72 +440,74 @@ public struct FloatingHUDOverlayView: View {
                 Task { await orchestrator.resetLockedSignal() }
             },
             onTriggerAutoScroll: {
-                orchestrator.requestAutoScrollback()
+                orchestrator.triggerManualHistoryLoad()
             }
         )
     }
 
+    /// Strict single 24pt priority banner slot preserving 78%–86% unobstructed chart height:
+    /// Priority: Signals Disabled > Risk Lock > News Blackout > Expiry Drift > PiP Toast.
     @ViewBuilder
-    private var compactAlertStrip: some View {
-        VStack(spacing: 4) {
-            if let pipToastMessage {
-                compactBanner(
-                    icon: "pip.enter",
-                    text: pipToastMessage,
-                    color: palette.warning.color,
-                    actionTitle: "Hide",
-                    action: { self.pipToastMessage = nil }
-                )
-            }
-
-            if case .signalsDisabled(let reason) = orchestrator.healthState {
-                compactBanner(
-                    icon: "exclamationmark.octagon.fill",
-                    text: "Signals Disabled: \(reason)",
-                    color: palette.bearish.color,
-                    actionTitle: "Inspector",
-                    action: { onOpenDrawer(.protocolInspector) }
-                )
-            } else if case .riskGuardBlind = orchestrator.healthState {
-                compactBanner(
-                    icon: "exclamationmark.triangle.fill",
-                    text: "Order Telemetry Degraded • Half Size",
-                    color: palette.bearish.color,
-                    actionTitle: "Inspector",
-                    action: { onOpenDrawer(.protocolInspector) }
-                )
-            }
-
-            if let news = orchestrator.activeNewsBlackout {
-                compactBanner(
-                    icon: "newspaper.fill",
-                    text: "News Blackout: \(news.currency) \(news.title)",
-                    color: palette.warning.color
-                )
-            }
-
-            if let exp = orchestrator.activeExpiryValidation, !exp.isUIAligned {
-                compactBanner(
-                    icon: "clock.badge.exclamationmark",
-                    text: "Expiry Drift (\(Int(exp.uiDriftSeconds ?? 0))s vs \(exp.effectiveHorizon.displayLabel))",
-                    color: palette.warning.color
-                )
-            }
-
-            switch orchestrator.riskState {
-            case .cooldownLocked(let anchor), .dailyStopLocked(let anchor), .dailyProfitLocked(let anchor):
-                compactBanner(
-                    icon: "lock.fill",
-                    text: "Anti-Tilt Locked (\(anchor.reason.rawValue))",
-                    color: palette.bearish.color
-                )
-            default:
-                EmptyView()
-            }
+    private var singlePriorityAlertSlot: some View {
+        if case .signalsDisabled(let reason) = orchestrator.healthState {
+            compactPriorityBanner(
+                icon: "exclamationmark.octagon.fill",
+                text: "Signals Paused: \(reason)",
+                color: palette.bearish.color,
+                actionTitle: "Check",
+                action: { onOpenDrawer(.protocolInspector) }
+            )
+        } else if case .riskGuardBlind = orchestrator.healthState {
+            compactPriorityBanner(
+                icon: "exclamationmark.triangle.fill",
+                text: "Order Feed Delayed • Half Size Active",
+                color: palette.bearish.color,
+                actionTitle: "Check",
+                action: { onOpenDrawer(.protocolInspector) }
+            )
+        } else if let riskBannerText = activeRiskLockBannerText {
+            compactPriorityBanner(
+                icon: "lock.fill",
+                text: riskBannerText,
+                color: palette.bearish.color
+            )
+        } else if let news = orchestrator.activeNewsBlackout {
+            compactPriorityBanner(
+                icon: "newspaper.fill",
+                text: "News Pause: \(news.currency) \(news.title)",
+                color: palette.warning.color
+            )
+        } else if let exp = orchestrator.activeExpiryValidation, !exp.isUIAligned {
+            compactPriorityBanner(
+                icon: "clock.badge.exclamationmark",
+                text: "Match Expiry on Chart (\(exp.effectiveHorizon.displayLabel))",
+                color: palette.warning.color
+            )
+        } else if let pipToastMessage {
+            compactPriorityBanner(
+                icon: "pip.enter",
+                text: pipToastMessage,
+                color: palette.warning.color,
+                actionTitle: "Hide",
+                action: { self.pipToastMessage = nil }
+            )
         }
     }
 
-    private func compactBanner(
+    private var activeRiskLockBannerText: String? {
+        switch orchestrator.riskState {
+        case .cooldownLocked:
+            return "Safety Pause Active — Cooldown"
+        case .dailyStopLocked:
+            return "Daily Loss Limit Reached — Paused"
+        case .dailyProfitLocked:
+            return "Daily Profit Goal Locked — Done for Today"
+        default:
+            return nil
+        }
+    }
+
+    private func compactPriorityBanner(
         icon: String,
         text: String,
         color: Color,
@@ -445,7 +516,7 @@ public struct FloatingHUDOverlayView: View {
     ) -> some View {
         HStack(spacing: 6) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(color)
             Text(text)
                 .font(.system(size: 10.5, weight: .semibold))
@@ -454,18 +525,21 @@ public struct FloatingHUDOverlayView: View {
             Spacer(minLength: 4)
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(palette.onAccentText.color)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
                     .background(Capsule().fill(color))
                     .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.webViewScrim.color))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(color.opacity(0.70), lineWidth: 0.9))
+        .frame(height: 24)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(palette.usesBlur ? palette.webViewScrim.color : Color(red: 10.0 / 255.0, green: 10.0 / 255.0, blue: 10.0 / 255.0))
+        )
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.70), lineWidth: 0.9))
     }
 
     // MARK: - Actions

@@ -19,6 +19,10 @@ public enum AppMetaKey: String, Sendable, CaseIterable {
     case audioEnabled = "audio_enabled"
     case hapticsEnabled = "haptics_enabled"
     case hudDockPosition = "hud_dock_position"
+    // KairOS v2.1 additive fast-start & friendly HUD keys
+    case fastStartMinBars = "fast_start_min_bars"
+    case autoScanEnabled = "auto_scan_enabled"
+    case voiceReadoutsEnabled = "voice_readouts_enabled"
 }
 
 public enum MarketDataStoreError: Error, LocalizedError, Sendable {
@@ -138,13 +142,19 @@ public actor MarketDataStore {
 
     // MARK: - Closed Candles & Tap-Lag Checkpoints
 
-    /// Batch upserts closed candles while preserving previously captured live payouts and
-    /// real post-open checkpoints (`priceAtT0..T20`, `second55Price`) against synthetic backfills.
-    public func upsertCandles(_ candles: [ClosedCandle]) throws {
+    /// Batch upserts closed candles with integer-second normalized `open_time` while preserving
+    /// previously captured `.liveCaptured` rows (OHLC, payouts, and real post-open checkpoints)
+    /// against synthetic backfills.
+    public func upsertCandles(_ candles: [ClosedCandle]) async throws {
         guard !candles.isEmpty else { return }
 
-        try dbPool.write { db in
+        try await dbPool.write { db in
             for candle in candles {
+                guard candle.openTime.isFinite,
+                      candle.open.isFinite, candle.high.isFinite, candle.low.isFinite, candle.close.isFinite,
+                      candle.open > 0, candle.high > 0, candle.low > 0, candle.close > 0
+                else { continue }
+                let normalizedOpenTime = Double(Int64(candle.openTime.rounded()))
                 try db.execute(
                     sql: """
                     INSERT INTO closed_candles (
@@ -154,10 +164,26 @@ public actor MarketDataStore {
                         price_at_t0, price_at_t05, price_at_t10, price_at_t20, second_55_price
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(symbol, timeframe_sec, open_time) DO UPDATE SET
-                        open = excluded.open,
-                        high = excluded.high,
-                        low = excluded.low,
-                        close = excluded.close,
+                        open = CASE
+                            WHEN closed_candles.payout_source = 'liveCaptured' AND excluded.payout_source != 'liveCaptured'
+                            THEN closed_candles.open
+                            ELSE excluded.open
+                        END,
+                        high = CASE
+                            WHEN closed_candles.payout_source = 'liveCaptured' AND excluded.payout_source != 'liveCaptured'
+                            THEN closed_candles.high
+                            ELSE excluded.high
+                        END,
+                        low = CASE
+                            WHEN closed_candles.payout_source = 'liveCaptured' AND excluded.payout_source != 'liveCaptured'
+                            THEN closed_candles.low
+                            ELSE excluded.low
+                        END,
+                        close = CASE
+                            WHEN closed_candles.payout_source = 'liveCaptured' AND excluded.payout_source != 'liveCaptured'
+                            THEN closed_candles.close
+                            ELSE excluded.close
+                        END,
                         payout_pct = CASE
                             WHEN closed_candles.payout_source = 'liveCaptured' AND excluded.payout_source != 'liveCaptured'
                             THEN closed_candles.payout_pct
@@ -177,7 +203,7 @@ public actor MarketDataStore {
                     arguments: [
                         candle.symbol,
                         candle.timeframe.rawValue,
-                        candle.openTime,
+                        normalizedOpenTime,
                         candle.open,
                         candle.high,
                         candle.low,
@@ -196,9 +222,9 @@ public actor MarketDataStore {
     }
 
     /// Returns the most recent `limit` closed candles in chronological ascending order (`open_time ASC`).
-    public func fetchCandles(symbol: String, timeframe: Timeframe, limit: Int = 250) throws -> [ClosedCandle] {
+    public func fetchCandles(symbol: String, timeframe: Timeframe, limit: Int = 250) async throws -> [ClosedCandle] {
         guard limit > 0 else { return [] }
-        return try dbPool.read { db in
+        return try await dbPool.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -220,8 +246,8 @@ public actor MarketDataStore {
         }
     }
 
-    public func candleCount(symbol: String, timeframe: Timeframe) throws -> Int {
-        try dbPool.read { db in
+    public func candleCount(symbol: String, timeframe: Timeframe) async throws -> Int {
+        try await dbPool.read { db in
             try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM closed_candles WHERE symbol = ? AND timeframe_sec = ?",
@@ -230,8 +256,8 @@ public actor MarketDataStore {
         }
     }
 
-    public func totalCandleCount() throws -> Int {
-        try dbPool.read { db in
+    public func totalCandleCount() async throws -> Int {
+        try await dbPool.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM closed_candles") ?? 0
         }
     }
@@ -242,8 +268,8 @@ public actor MarketDataStore {
     /// - 30m / 1h: 365 days
     /// - live_payout_captures: 30 days
     @discardableResult
-    public func pruneExpiredCandles(nowEpoch: TimeInterval = Date().timeIntervalSince1970) throws -> Int {
-        try dbPool.write { db in
+    public func pruneExpiredCandles(nowEpoch: TimeInterval = Date().timeIntervalSince1970) async throws -> Int {
+        try await dbPool.write { db in
             var totalDeleted = 0
             for tf in Timeframe.allCases {
                 let cutoff = nowEpoch - Double(tf.retentionDays) * 86_400.0
@@ -265,8 +291,8 @@ public actor MarketDataStore {
 
     // MARK: - Live Payout Captures
 
-    public func recordPayoutCapture(_ info: InstrumentInfo) throws {
-        try dbPool.write { db in
+    public func recordPayoutCapture(_ info: InstrumentInfo) async throws {
+        try await dbPool.write { db in
             try db.execute(
                 sql: """
                 INSERT INTO live_payout_captures (
@@ -284,8 +310,8 @@ public actor MarketDataStore {
         }
     }
 
-    public func fetchRecentPayoutCaptures(symbol: String, since epoch: TimeInterval) throws -> [PayoutCaptureSample] {
-        try dbPool.read { db in
+    public func fetchRecentPayoutCaptures(symbol: String, since epoch: TimeInterval) async throws -> [PayoutCaptureSample] {
+        try await dbPool.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -310,8 +336,8 @@ public actor MarketDataStore {
 
     // MARK: - Selected Pairs (`scan_selection`) & Scan Mode
 
-    public func loadSelectedPairs() throws -> [SelectedPairConfig] {
-        try dbPool.read { db in
+    public func loadSelectedPairs() async throws -> [SelectedPairConfig] {
+        try await dbPool.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -356,7 +382,7 @@ public actor MarketDataStore {
 
     /// Inserts or updates a selected pair, enforcing the max-5 pinned watchlist cap and
     /// hard-blocking `EntryMode.currentCandle` on `.m1`.
-    public func saveSelectedPair(_ config: SelectedPairConfig) throws {
+    public func saveSelectedPair(_ config: SelectedPairConfig) async throws {
         let sanitizedModes = SelectedPairConfig.sanitizedEntryModes(config.entryModeByTimeframe)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -375,7 +401,7 @@ public actor MarketDataStore {
         }
 
         let now = Date().timeIntervalSince1970
-        try dbPool.write { db in
+        try await dbPool.write { db in
             let alreadyExists = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM scan_selection WHERE symbol = ?",
@@ -416,15 +442,15 @@ public actor MarketDataStore {
         }
     }
 
-    public func removeSelectedPair(symbol: String) throws {
-        try dbPool.write { db in
+    public func removeSelectedPair(symbol: String) async throws {
+        try await dbPool.write { db in
             try db.execute(sql: "DELETE FROM scan_selection WHERE symbol = ?", arguments: [symbol])
         }
     }
 
-    public func reorderSelectedPairs(_ orderedSymbols: [String]) throws {
+    public func reorderSelectedPairs(_ orderedSymbols: [String]) async throws {
         let now = Date().timeIntervalSince1970
-        try dbPool.write { db in
+        try await dbPool.write { db in
             for (index, symbol) in orderedSymbols.enumerated() {
                 try db.execute(
                     sql: "UPDATE scan_selection SET sort_order = ?, updated_at = ? WHERE symbol = ?",
@@ -434,28 +460,28 @@ public actor MarketDataStore {
         }
     }
 
-    public func loadScanMode() throws -> ScanMode {
-        guard let raw = try getMeta(.scanMode), let mode = ScanMode(rawValue: raw) else {
+    public func loadScanMode() async throws -> ScanMode {
+        guard let raw = try await getMeta(.scanMode), let mode = ScanMode(rawValue: raw) else {
             return .focus
         }
         return mode
     }
 
-    public func saveScanMode(_ mode: ScanMode) throws {
-        try setMeta(.scanMode, value: mode.rawValue)
+    public func saveScanMode(_ mode: ScanMode) async throws {
+        try await setMeta(.scanMode, value: mode.rawValue)
     }
 
     // MARK: - Protocol Config Storage (`protocol_config`)
 
-    public func loadRawProtocolConfigJSON() throws -> String? {
-        try dbPool.read { db in
+    public func loadRawProtocolConfigJSON() async throws -> String? {
+        try await dbPool.read { db in
             try String.fetchOne(db, sql: "SELECT config_json FROM protocol_config WHERE id = 1")
         }
     }
 
-    public func saveRawProtocolConfigJSON(_ json: String) throws {
+    public func saveRawProtocolConfigJSON(_ json: String) async throws {
         let now = Date().timeIntervalSince1970
-        try dbPool.write { db in
+        try await dbPool.write { db in
             try db.execute(
                 sql: """
                 INSERT INTO protocol_config (id, config_json, updated_at)
@@ -471,8 +497,8 @@ public actor MarketDataStore {
 
     // MARK: - App Metadata (`app_meta`)
 
-    public func getMeta(_ key: AppMetaKey) throws -> String? {
-        try dbPool.read { db in
+    public func getMeta(_ key: AppMetaKey) async throws -> String? {
+        try await dbPool.read { db in
             try String.fetchOne(
                 db,
                 sql: "SELECT value FROM app_meta WHERE key = ?",
@@ -481,9 +507,9 @@ public actor MarketDataStore {
         }
     }
 
-    public func setMeta(_ key: AppMetaKey, value: String) throws {
+    public func setMeta(_ key: AppMetaKey, value: String) async throws {
         let now = Date().timeIntervalSince1970
-        try dbPool.write { db in
+        try await dbPool.write { db in
             try db.execute(
                 sql: """
                 INSERT INTO app_meta (key, value, updated_at)
@@ -497,8 +523,8 @@ public actor MarketDataStore {
         }
     }
 
-    public func deleteMeta(_ key: AppMetaKey) throws {
-        try dbPool.write { db in
+    public func deleteMeta(_ key: AppMetaKey) async throws {
+        try await dbPool.write { db in
             try db.execute(sql: "DELETE FROM app_meta WHERE key = ?", arguments: [key.rawValue])
         }
     }
@@ -508,7 +534,9 @@ public actor MarketDataStore {
     private static func decodeCandle(from row: Row) -> ClosedCandle? {
         let tfRaw: Int = row["timeframe_sec"]
         let payoutSourceRaw: String = row["payout_source"]
+        let rawOpenTime: Double = row["open_time"]
         guard
+            rawOpenTime.isFinite,
             let timeframe = Timeframe(rawValue: tfRaw),
             let payoutSource = PayoutSource(rawValue: payoutSourceRaw)
         else {
@@ -518,7 +546,7 @@ public actor MarketDataStore {
         return ClosedCandle(
             symbol: row["symbol"],
             timeframe: timeframe,
-            openTime: row["open_time"],
+            openTime: Double(Int64(rawOpenTime.rounded())),
             open: row["open"],
             high: row["high"],
             low: row["low"],

@@ -122,19 +122,22 @@ public struct PermutationEntropyReading: Sendable, Equatable {
     public let tieFraction: Double
     public let isWarmedUp: Bool
     public let isHardVetoed: Bool
+    public let isHighNoiseWarning: Bool
 
     public init(
         order: Int,
         normalizedEntropy: Double,
         tieFraction: Double,
         isWarmedUp: Bool,
-        isHardVetoed: Bool
+        isHardVetoed: Bool,
+        isHighNoiseWarning: Bool = false
     ) {
         self.order = order
         self.normalizedEntropy = normalizedEntropy
         self.tieFraction = tieFraction
         self.isWarmedUp = isWarmedUp
         self.isHardVetoed = isHardVetoed
+        self.isHighNoiseWarning = isHighNoiseWarning
     }
 }
 
@@ -182,6 +185,8 @@ public struct TickMicrostructureReading: Sendable, Equatable {
     public let isPingPongVetoed: Bool
     public let reversalTickCount: Int
     public let spikeReclaimRatio: Double
+    /// Signed direction of micro-snapback reversal: +1 bullish, -1 bearish, 0 none.
+    public let reversalDirectionSign: Int
 
     public init(
         zLow: Double,
@@ -192,7 +197,8 @@ public struct TickMicrostructureReading: Sendable, Equatable {
         sigmaTickEWMA: Double,
         isPingPongVetoed: Bool,
         reversalTickCount: Int,
-        spikeReclaimRatio: Double
+        spikeReclaimRatio: Double,
+        reversalDirectionSign: Int = 0
     ) {
         self.zLow = zLow
         self.tdi = tdi
@@ -203,6 +209,7 @@ public struct TickMicrostructureReading: Sendable, Equatable {
         self.isPingPongVetoed = isPingPongVetoed
         self.reversalTickCount = reversalTickCount
         self.spikeReclaimRatio = spikeReclaimRatio
+        self.reversalDirectionSign = reversalDirectionSign
     }
 }
 
@@ -278,10 +285,11 @@ public enum QuantMathEngine {
         let kalman = runJosephLogKalman(closes: closes, timeframe: timeframe)
         let pe = permutationEntropy(closes: closes)
         let markov = markovAndACF(closes: closes, fallbackSigmaGK: vol.sigmaGarmanKlass)
-        let zLow = computeZLow(closes: closes, period: 20)
+        let zPeriod = closes.count >= 20 ? 20 : max(2, min(14, closes.count))
+        let zLow = computeZLow(closes: closes, period: zPeriod)
 
         let veto: String?
-        if vol.isVolatilityKillSwitch {
+        if closes.count >= 20 && vol.isVolatilityKillSwitch {
             veto = String(format: "Extreme Volatility Kill-Switch (VRR %.2f > 2.50)", vol.vrr)
         } else if pe.isHardVetoed {
             if pe.tieFraction > 0.30 {
@@ -759,14 +767,76 @@ public enum QuantMathEngine {
         )
     }
 
-    // MARK: - 6. Permutation Entropy (PE_4 for N >= 65, PE_3 for 35 <= N < 65)
+    // MARK: - 6. Permutation Entropy (PE_4 for N >= 65, PE_3 for 35 <= N < 65, Miller-Madow PE_3 for 10 <= N < 35)
 
     public static func permutationEntropy(closes: ContiguousArray<Double>) -> PermutationEntropyReading {
         let count = closes.count
-        guard count >= 35 else {
+        guard count >= 10 else {
             return PermutationEntropyReading(
                 order: 3, normalizedEntropy: 0.50, tieFraction: 0.0,
-                isWarmedUp: false, isHardVetoed: false
+                isWarmedUp: false, isHardVetoed: false, isHighNoiseWarning: false
+            )
+        }
+
+        let tieEps = 1e-12
+
+        // Fast-Start Miller-Madow bias-corrected PE_3 for 10 <= N <= 34
+        if count < 35 {
+            let numWindows = count - 2
+            var counts = ContiguousArray<Int>(repeating: 0, count: 6)
+            var tieWindows = 0
+            var validWindows = 0
+
+            for i in 0..<numWindows {
+                let a = closes[i]
+                let b = closes[i + 1]
+                let c = closes[i + 2]
+                if !a.isFinite || !b.isFinite || !c.isFinite
+                    || abs(a - b) <= tieEps || abs(a - c) <= tieEps || abs(b - c) <= tieEps
+                {
+                    tieWindows += 1
+                    continue
+                }
+                let code = lehmerCode3(a, b, c)
+                counts[code] += 1
+                validWindows += 1
+            }
+
+            let tieFrac = numWindows > 0 ? Double(tieWindows) / Double(numWindows) : 1.0
+            let hardVeto = tieFrac > 0.30
+
+            guard validWindows >= 3 else {
+                return PermutationEntropyReading(
+                    order: 3,
+                    normalizedEntropy: 1.0,
+                    tieFraction: tieFrac,
+                    isWarmedUp: true,
+                    isHardVetoed: hardVeto,
+                    isHighNoiseWarning: true
+                )
+            }
+
+            let mValid = Double(validWindows)
+            var h3 = 0.0
+            var kPos = 0
+            for c in counts where c > 0 {
+                kPos += 1
+                let p = Double(c) / mValid
+                h3 -= p * log(p)
+            }
+            let maxH = log(6.0)
+            let biasCorrection = Double(max(0, kPos - 1)) / (2.0 * mValid)
+            let hMM = min(maxH, h3 + biasCorrection)
+            let rawPE3 = maxH > 0 ? (hMM / maxH) : 1.0
+            let pe3 = rawPE3.isFinite ? max(0.0, min(1.0, rawPE3)) : 1.0
+
+            return PermutationEntropyReading(
+                order: 3,
+                normalizedEntropy: pe3,
+                tieFraction: tieFrac.isFinite ? max(0.0, min(1.0, tieFrac)) : 0.0,
+                isWarmedUp: true,
+                isHardVetoed: hardVeto,
+                isHighNoiseWarning: pe3 > 0.94
             )
         }
 
@@ -777,14 +847,13 @@ public enum QuantMathEngine {
         guard numWindows >= 10 else {
             return PermutationEntropyReading(
                 order: order, normalizedEntropy: 0.50, tieFraction: 0.0,
-                isWarmedUp: false, isHardVetoed: false
+                isWarmedUp: false, isHardVetoed: false, isHighNoiseWarning: false
             )
         }
 
         let numPatterns = order == 4 ? 24 : 6
         var counts = ContiguousArray<Int>(repeating: 0, count: numPatterns)
         var tieWindows = 0
-        let tieEps = 1e-12
 
         if order == 3 {
             for i in 0..<numWindows {
@@ -823,13 +892,15 @@ public enum QuantMathEngine {
         let normEntropy = maxEntropy > 0 ? max(0.0, min(1.0, entropy / maxEntropy)) : 0.5
         let tieFrac = Double(tieWindows) / nD
         let hardVeto = (order == 4 && normEntropy > 0.92) || (tieFrac > 0.30)
+        let highNoise = (order == 3 && normEntropy > 0.94) || (order == 4 && normEntropy > 0.92)
 
         return PermutationEntropyReading(
             order: order,
             normalizedEntropy: normEntropy,
             tieFraction: tieFrac,
             isWarmedUp: true,
-            isHardVetoed: hardVeto
+            isHardVetoed: hardVeto,
+            isHighNoiseWarning: highNoise
         )
     }
 
@@ -1008,12 +1079,14 @@ public enum QuantMathEngine {
         closes: ContiguousArray<Double>,
         windowSec: Double = 15.0
     ) -> TickMicrostructureReading {
-        let zLow = computeZLow(closes: closes, period: 20)
+        let zPeriod = closes.count >= 20 ? 20 : max(2, min(14, closes.count))
+        let zLow = computeZLow(closes: closes, period: zPeriod)
         guard ticks.count >= 2 else {
             return TickMicrostructureReading(
                 zLow: zLow, tdi: 0.0, zTickRate: 0.0, erTick: 0.0, sfr: 1.0,
                 sigmaTickEWMA: 1e-6, isPingPongVetoed: true,
-                reversalTickCount: 0, spikeReclaimRatio: 0.0
+                reversalTickCount: 0, spikeReclaimRatio: 0.0,
+                reversalDirectionSign: 0
             )
         }
 
@@ -1022,8 +1095,17 @@ public enum QuantMathEngine {
         let recent = ticks.filter { $0.monotonicArrivalSec >= cutoffMono }
         let evalTicks = recent.count >= 2 ? recent : Array(ticks.suffix(min(ticks.count, 30)))
 
-        // Winsorized tick-delta EWMA (seed >= 1e-6 so flat pauses never deadlock)
-        var sigmaEWMA = 1e-6
+        // Price-scale-aware initial sigmaTickEWMA seed (first finite non-zero delta or max(1e-6, price * 1e-5))
+        let scaleFloor = max(1e-6, abs(evalTicks[0].price) * 1e-5)
+        var initialSigma = scaleFloor
+        for i in 1..<evalTicks.count {
+            let d = abs(evalTicks[i].price - evalTicks[i - 1].price)
+            if d.isFinite && d > 1e-12 {
+                initialSigma = max(1e-6, d)
+                break
+            }
+        }
+        var sigmaEWMA = initialSigma
         let alphaTick = 0.15
         var upTicks = 0
         var downTicks = 0
@@ -1062,12 +1144,13 @@ public enum QuantMathEngine {
         let sfr = nonZeroDeltas < 2 ? 1.0 : Double(signFlips) / Double(nonZeroDeltas - 1)
         let isPingPongVetoed = (erTick < 0.18 && sfr > 0.65)
 
-        // 60-window 1-second bucket tick-arrival Z-score
+        // Observed-span 1-second bucket tick-arrival Z-score
         let zTickRate = computeTickRateZScore(ticks: ticks, latestMono: latestMono)
 
-        // Micro-snapback reversal ticks + reclaim ratio against recent extreme
+        // Micro-snapback reversal ticks + reclaim ratio + signed reversal direction
         var reversalCount = 0
         var reclaimRatio = 0.0
+        var reversalDirectionSign = 0
         if evalTicks.count >= 4 {
             let lastPrice = evalTicks[evalTicks.count - 1].price
             var hi = evalTicks[0].price
@@ -1080,6 +1163,7 @@ public enum QuantMathEngine {
             let lastDir = lastPrice - evalTicks[evalTicks.count - 2].price
             let dirSign = lastDir > 1e-12 ? 1 : (lastDir < -1e-12 ? -1 : 0)
             if dirSign != 0 {
+                reversalDirectionSign = dirSign
                 for j in stride(from: evalTicks.count - 1, through: 1, by: -1) {
                     let step = evalTicks[j].price - evalTicks[j - 1].price
                     if (dirSign > 0 && step > 1e-12) || (dirSign < 0 && step < -1e-12) {
@@ -1105,8 +1189,83 @@ public enum QuantMathEngine {
             sigmaTickEWMA: sigmaEWMA,
             isPingPongVetoed: isPingPongVetoed,
             reversalTickCount: reversalCount,
-            spikeReclaimRatio: reclaimRatio
+            spikeReclaimRatio: reclaimRatio,
+            reversalDirectionSign: reversalDirectionSign
         )
+    }
+
+    /// Causal EMA-smoothed tick imbalance (`alpha = 2 / 11` over signed tick steps `{-1, +1}`)
+    /// plus normalized cumulative imbalance `thetaNorm` against EWMA expected tick count.
+    /// Returns `(0.0, 0.0)` cleanly if fewer than 4 ticks are available.
+    public static func computeEMATickImbalance(ticks: [RawTick]) -> (imbalance: Double, thetaNorm: Double) {
+        guard ticks.count >= 4 else { return (0.0, 0.0) }
+
+        let alpha = 2.0 / 11.0
+        var hasInit = false
+        var emaImbalance = 0.0
+        var prevSign = 0.0
+        var signedSteps = 0
+        var cumulativeTheta = 0.0
+
+        // Track 1-second bucket counts for EWMA expected tick count
+        var expectedTickCount = 4.0
+        var currentBucketSec: Int?
+        var currentBucketCount = 0.0
+        let countAlpha = 0.20
+
+        for i in 1..<ticks.count {
+            let prev = ticks[i - 1].price
+            let curr = ticks[i].price
+            guard prev.isFinite, curr.isFinite else { continue }
+
+            let dP = curr - prev
+            let stepSign: Double
+            if dP > 1e-12 {
+                stepSign = 1.0
+            } else if dP < -1e-12 {
+                stepSign = -1.0
+            } else if prevSign != 0.0 {
+                stepSign = prevSign
+            } else {
+                continue
+            }
+
+            prevSign = stepSign
+            signedSteps += 1
+            cumulativeTheta += stepSign
+
+            if !hasInit {
+                emaImbalance = stepSign
+                hasInit = true
+            } else {
+                emaImbalance = (alpha * stepSign) + ((1.0 - alpha) * emaImbalance)
+            }
+
+            let mono = ticks[i].monotonicArrivalSec
+            if mono.isFinite {
+                let secIdx = Int(floor(mono))
+                if let cur = currentBucketSec {
+                    if secIdx == cur {
+                        currentBucketCount += 1.0
+                    } else {
+                        expectedTickCount = (countAlpha * max(1.0, currentBucketCount)) + ((1.0 - countAlpha) * expectedTickCount)
+                        currentBucketSec = secIdx
+                        currentBucketCount = 1.0
+                    }
+                } else {
+                    currentBucketSec = secIdx
+                    currentBucketCount = 1.0
+                }
+            }
+        }
+
+        guard signedSteps >= 3 else { return (0.0, 0.0) }
+
+        let normScale = max(Double(signedSteps), max(1.0, expectedTickCount))
+        let rawThetaNorm = cumulativeTheta / normScale
+        let clampedImb = emaImbalance.isFinite ? max(-1.0, min(1.0, emaImbalance)) : 0.0
+        let clampedTheta = rawThetaNorm.isFinite ? max(-1.0, min(1.0, rawThetaNorm)) : 0.0
+        return (clampedImb, clampedTheta)
     }
 
     /// Enforces all-timeframe feed latency, dispatch latency, jitter CV, and ultra-short tick count floors.
@@ -1174,7 +1333,7 @@ public enum QuantMathEngine {
     // MARK: - Helpers
 
     public static func computeZLow(closes: ContiguousArray<Double>, period: Int = 20) -> Double {
-        guard closes.count >= period else { return 0.0 }
+        guard period >= 2, closes.count >= period else { return 0.0 }
         let start = closes.count - period
         var sum = 0.0
         for i in start..<closes.count { sum += closes[i] }
@@ -1192,23 +1351,32 @@ public enum QuantMathEngine {
 
     private static func computeTickRateZScore(ticks: [RawTick], latestMono: Double) -> Double {
         var buckets = ContiguousArray<Double>(repeating: 0.0, count: 60)
+        var oldestMono = latestMono
         for tk in ticks {
-            let age = Int(floor(latestMono - tk.monotonicArrivalSec))
+            let dt = latestMono - tk.monotonicArrivalSec
+            guard dt.isFinite, dt >= 0.0, dt < 60.0 else { continue }
+            if tk.monotonicArrivalSec < oldestMono {
+                oldestMono = tk.monotonicArrivalSec
+            }
+            let age = Int(floor(dt))
             if age >= 0 && age < 60 {
                 buckets[age] += 1.0
             }
         }
-        // Current 1-second bucket vs prior 59 seconds
+        // Current 1-second bucket vs observed prior span (clamped to [5.0, 59.0] sec)
+        let observedSpanSec = max(5.0, min(59.0, latestMono - oldestMono))
+        let priorBucketCount = max(5, min(59, Int(ceil(observedSpanSec))))
         let current = buckets[0]
         var sum = 0.0
-        for i in 1..<60 { sum += buckets[i] }
-        let mean = sum / 59.0
+        for i in 1...priorBucketCount { sum += buckets[i] }
+        let denom = max(5.0, observedSpanSec)
+        let mean = sum / denom
         var varSum = 0.0
-        for i in 1..<60 {
+        for i in 1...priorBucketCount {
             let d = buckets[i] - mean
             varSum += d * d
         }
-        let std = sqrt(max(0.0, varSum / 59.0))
+        let std = sqrt(max(0.0, varSum / denom))
         guard std > 1e-6 else { return 0.0 }
         let z = (current - mean) / std
         return z.isFinite ? max(-10.0, min(10.0, z)) : 0.0

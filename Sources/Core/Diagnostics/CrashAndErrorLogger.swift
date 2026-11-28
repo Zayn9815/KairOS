@@ -31,12 +31,37 @@ public struct AppLogEntry: Sendable, Codable, Equatable, Identifiable {
     }
 }
 
-/// Pre-allocated C buffers for strictly async-signal-safe POSIX crash logging
-/// (zero Swift String, zero snprintf, zero heap allocation inside signal handler).
+/// Pre-allocated C path/prefix pointers and saved prior signal/exception handlers
+/// for strictly async-signal-safe POSIX crash logging (zero Swift heap/String/Array allocations).
 private nonisolated(unsafe) var gKairosCrashFilePath: UnsafeMutablePointer<CChar>?
 private nonisolated(unsafe) var gKairosSignalPrefix: UnsafeMutablePointer<CChar>?
 private nonisolated(unsafe) var gKairosSignalPrefixLen: Int = 0
-private nonisolated(unsafe) var gKairosSignalDigitBuf: UnsafeMutablePointer<UInt8>?
+private nonisolated(unsafe) var gKairosPriorExceptionHandler: NSUncaughtExceptionHandler?
+
+private nonisolated(unsafe) var gPriorSigAbrt = sigaction()
+private nonisolated(unsafe) var gHasPriorSigAbrt: Bool = false
+private nonisolated(unsafe) var gPriorSigSegv = sigaction()
+private nonisolated(unsafe) var gHasPriorSigSegv: Bool = false
+private nonisolated(unsafe) var gPriorSigBus = sigaction()
+private nonisolated(unsafe) var gHasPriorSigBus: Bool = false
+private nonisolated(unsafe) var gPriorSigIll = sigaction()
+private nonisolated(unsafe) var gHasPriorSigIll: Bool = false
+private nonisolated(unsafe) var gPriorSigTrap = sigaction()
+private nonisolated(unsafe) var gHasPriorSigTrap: Bool = false
+
+private func kairosWriteAllAsyncSignalSafe(_ fd: Int32, _ ptr: UnsafeRawPointer, _ totalLen: Int) {
+    var written = 0
+    while written < totalLen {
+        let rc = Darwin.write(fd, ptr.advanced(by: written), totalLen - written)
+        if rc > 0 {
+            written += rc
+        } else if rc < 0 && errno == EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+}
 
 /// Objective-C NSException crash writer (allowed to use Swift String outside POSIX signal context).
 private func kairosWriteNSExceptionCrashSync(_ text: String) {
@@ -45,7 +70,7 @@ private func kairosWriteNSExceptionCrashSync(_ text: String) {
     guard fd >= 0 else { return }
     text.withCString { cstr in
         let len = strlen(cstr)
-        _ = Darwin.write(fd, cstr, len)
+        kairosWriteAllAsyncSignalSafe(fd, cstr, len)
     }
     _ = Darwin.fsync(fd)
     Darwin.close(fd)
@@ -62,19 +87,75 @@ private func kairosUncaughtNSExceptionHandler(_ exception: NSException) {
     \(stack)
     """
     kairosWriteNSExceptionCrashSync(report)
+    if let prior = gKairosPriorExceptionHandler {
+        prior(exception)
+    }
+}
+
+private func restorePriorSignalAction(for sig: Int32) {
+    var restored = false
+    switch sig {
+    case SIGABRT where gHasPriorSigAbrt:
+        var prev = gPriorSigAbrt
+        _ = sigaction(sig, &prev, nil)
+        restored = true
+    case SIGSEGV where gHasPriorSigSegv:
+        var prev = gPriorSigSegv
+        _ = sigaction(sig, &prev, nil)
+        restored = true
+    case SIGBUS where gHasPriorSigBus:
+        var prev = gPriorSigBus
+        _ = sigaction(sig, &prev, nil)
+        restored = true
+    case SIGILL where gHasPriorSigIll:
+        var prev = gPriorSigIll
+        _ = sigaction(sig, &prev, nil)
+        restored = true
+    case SIGTRAP where gHasPriorSigTrap:
+        var prev = gPriorSigTrap
+        _ = sigaction(sig, &prev, nil)
+        restored = true
+    default:
+        break
+    }
+
+    if !restored {
+        var defAction = sigaction()
+        defAction.__sigaction_u.__sa_handler = SIG_DFL
+        sigemptyset(&defAction.sa_mask)
+        defAction.sa_flags = 0
+        _ = sigaction(sig, &defAction, nil)
+    }
 }
 
 /// Top-level non-capturing `@convention(c)` POSIX signal handler.
-/// Uses strictly async-signal-safe POSIX syscalls (`open`, `write`, `fsync`, `close`, `raise`)
-/// and pure base-10 integer formatting into a pre-allocated C buffer.
+/// Uses strictly async-signal-safe POSIX syscalls (`open`, `write` retry loop, `fsync`, `close`,
+/// `sigaction`, `raise`) and a stack-local fixed C-tuple byte buffer (zero global digit buffer,
+/// zero Swift heap/String/Array allocations).
 private let kairosSignalHandler: @convention(c) (Int32) -> Void = { sig in
     if let pathPtr = gKairosCrashFilePath {
         let fd = Darwin.open(pathPtr, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o644))
         if fd >= 0 {
             if let prefixPtr = gKairosSignalPrefix, gKairosSignalPrefixLen > 0 {
-                _ = Darwin.write(fd, prefixPtr, gKairosSignalPrefixLen)
+                kairosWriteAllAsyncSignalSafe(fd, prefixPtr, gKairosSignalPrefixLen)
             }
-            if let buf = gKairosSignalDigitBuf {
+
+            // Stack-local 32-byte fixed C-tuple buffer
+            var stackBuf: (
+                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+            ) = (
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0
+            )
+
+            withUnsafeMutableBytes(of: &stackBuf) { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                let buf = base.assumingMemoryBound(to: UInt8.self)
                 var value: Int64 = Int64(sig)
                 var pos = 0
                 if value < 0 {
@@ -104,12 +185,15 @@ private let kairosSignalHandler: @convention(c) (Int32) -> Void = { sig in
                 }
                 buf[pos] = 10 // '\n'
                 pos += 1
-                _ = Darwin.write(fd, buf, pos)
+                kairosWriteAllAsyncSignalSafe(fd, base, pos)
             }
+
             _ = Darwin.fsync(fd)
             Darwin.close(fd)
         }
     }
+
+    restorePriorSignalAction(for: sig)
     Darwin.raise(sig)
 }
 
@@ -117,62 +201,102 @@ private func installAsyncSignalSafeTrap(for sig: Int32) {
     var action = sigaction()
     action.__sigaction_u.__sa_handler = kairosSignalHandler
     sigemptyset(&action.sa_mask)
-    action.sa_flags = SA_RESETHAND
-    _ = sigaction(sig, &action, nil)
+    action.sa_flags = SA_NODEFER
+
+    var prior = sigaction()
+    if sigaction(sig, &action, &prior) == 0 {
+        switch sig {
+        case SIGABRT:
+            gPriorSigAbrt = prior
+            gHasPriorSigAbrt = true
+        case SIGSEGV:
+            gPriorSigSegv = prior
+            gHasPriorSigSegv = true
+        case SIGBUS:
+            gPriorSigBus = prior
+            gHasPriorSigBus = true
+        case SIGILL:
+            gPriorSigIll = prior
+            gHasPriorSigIll = true
+        case SIGTRAP:
+            gPriorSigTrap = prior
+            gHasPriorSigTrap = true
+        default:
+            break
+        }
+    }
 }
 
-/// Background serial disk writer with <= 512 KB log rotation so routine log I/O never blocks `@MainActor`.
-private actor RuntimeLogFileWriter {
+private enum RuntimeLogWriteOp: Sendable {
+    case configure(URL)
+    case append(AppLogEntry)
+    case clear
+}
+
+/// Strictly serialized background disk writer with <= 512 KB log rotation so routine log I/O
+/// never blocks `@MainActor` and never reorders entries.
+private final class SerialRuntimeLogWriter: Sendable {
     private static let maxFileBytes: UInt64 = 512 * 1024 // 512 KB
+    private let continuation: AsyncStream<RuntimeLogWriteOp>.Continuation
 
-    private var fileURL: URL?
-    private let formatter = ISO8601DateFormatter()
+    init() {
+        let (stream, cont) = AsyncStream<RuntimeLogWriteOp>.makeStream(bufferingPolicy: .bufferingNewest(1024))
+        self.continuation = cont
 
-    func configure(url: URL) {
-        self.fileURL = url
-    }
+        Task.detached(priority: .utility) {
+            var fileURL: URL?
+            let formatter = ISO8601DateFormatter()
+            for await op in stream {
+                switch op {
+                case .configure(let url):
+                    fileURL = url
+                case .clear:
+                    if let url = fileURL {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                case .append(let entry):
+                    guard let url = fileURL else { continue }
+                    let line = "[\(formatter.string(from: Date(timeIntervalSince1970: entry.timestamp)))] [\(entry.severity.rawValue)] [\(entry.category)] \(entry.message)\n"
+                    guard let data = line.data(using: .utf8) else { continue }
 
-    func append(_ entry: AppLogEntry) {
-        guard let url = fileURL else { return }
-        let line = "[\(formatter.string(from: Date(timeIntervalSince1970: entry.timestamp)))] [\(entry.severity.rawValue)] [\(entry.category)] \(entry.message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-
-        let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let fileSize = attrs[.size] as? UInt64,
-               fileSize + UInt64(data.count) > Self.maxFileBytes
-            {
-                // Rotate by keeping the newer half of the file so size stays <= 512 KB
-                if let existing = try? Data(contentsOf: url) {
-                    let keepBytes = Int(Self.maxFileBytes / 2)
-                    let tail = existing.count > keepBytes ? existing.suffix(keepBytes) : existing
-                    var rotated = Data(tail)
-                    rotated.append(data)
-                    try? rotated.write(to: url, options: .atomic)
-                    return
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: url.path) {
+                        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                           let fileSize = attrs[.size] as? UInt64,
+                           fileSize + UInt64(data.count) > Self.maxFileBytes
+                        {
+                            if let existing = try? Data(contentsOf: url) {
+                                let keepBytes = Int(Self.maxFileBytes / 2)
+                                let tail = existing.count > keepBytes ? existing.suffix(keepBytes) : existing
+                                var rotated = Data(tail)
+                                rotated.append(data)
+                                try? rotated.write(to: url, options: .atomic)
+                                continue
+                            }
+                        }
+                        if let handle = try? FileHandle(forWritingTo: url) {
+                            _ = try? handle.seekToEnd()
+                            try? handle.write(contentsOf: data)
+                            try? handle.close()
+                        }
+                    } else {
+                        try? data.write(to: url, options: .atomic)
+                    }
                 }
             }
-            if let handle = try? FileHandle(forWritingTo: url) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-                try? handle.close()
-            }
-        } else {
-            try? data.write(to: url, options: .atomic)
         }
     }
 
-    func clear() {
-        guard let url = fileURL else { return }
-        try? FileManager.default.removeItem(at: url)
+    func enqueue(_ op: RuntimeLogWriteOp) {
+        continuation.yield(op)
     }
 }
 
 /// Persistent Crash & Error Logger capturing:
-/// 1. Uncaught Objective-C `NSException`s (with full call stack) persisted to disk before termination.
-/// 2. Fatal POSIX signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`) via `sigaction` (`SA_RESETHAND`).
-/// 3. Rolling 300-entry structured runtime Error & Event log written on a background actor with 512 KB rotation.
+/// 1. Uncaught Objective-C `NSException`s (chaining prior handler) persisted to disk before termination.
+/// 2. Fatal POSIX signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`) via `sigaction` (`SA_NODEFER`)
+///    with stack-local formatting, partial-write retry loop, and restoration of prior signal handlers.
+/// 3. Rolling 300-entry structured runtime Error & Event log written on a single serialized FIFO stream with 512 KB rotation.
 @MainActor
 @Observable
 public final class CrashAndErrorLogger {
@@ -186,7 +310,7 @@ public final class CrashAndErrorLogger {
     private var crashFileURL: URL?
     private var errorLogFileURL: URL?
     private var isInstalled = false
-    @ObservationIgnored private let diskWriter = RuntimeLogFileWriter()
+    @ObservationIgnored private let diskWriter = SerialRuntimeLogWriter()
 
     private init() {}
 
@@ -201,10 +325,7 @@ public final class CrashAndErrorLogger {
         self.crashFileURL = crashURL
         self.errorLogFileURL = logURL
 
-        let writer = diskWriter
-        Task.detached(priority: .utility) {
-            await writer.configure(url: logURL)
-        }
+        diskWriter.enqueue(.configure(logURL))
 
         if let existingCrash = try? String(contentsOf: crashURL, encoding: .utf8),
            !existingCrash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -222,11 +343,8 @@ public final class CrashAndErrorLogger {
             gKairosSignalPrefix = prefixDup
             gKairosSignalPrefixLen = strlen(prefixDup)
         }
-        if gKairosSignalDigitBuf == nil {
-            gKairosSignalDigitBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
-            gKairosSignalDigitBuf?.initialize(repeating: 0, count: 32)
-        }
 
+        gKairosPriorExceptionHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler(kairosUncaughtNSExceptionHandler)
         installAsyncSignalSafeTrap(for: SIGABRT)
         installAsyncSignalSafeTrap(for: SIGSEGV)
@@ -243,10 +361,7 @@ public final class CrashAndErrorLogger {
         if entries.count > maxEntries {
             entries.removeLast(entries.count - maxEntries)
         }
-        let writer = diskWriter
-        Task.detached(priority: .utility) {
-            await writer.append(entry)
-        }
+        diskWriter.enqueue(.append(entry))
     }
 
     public func markCrashReportRead() {
@@ -263,10 +378,7 @@ public final class CrashAndErrorLogger {
 
     public func clearRuntimeLogs() {
         entries.removeAll()
-        let writer = diskWriter
-        Task.detached(priority: .utility) {
-            await writer.clear()
-        }
+        diskWriter.enqueue(.clear)
     }
 
     public func exportFullDiagnosticBundleText() -> String {

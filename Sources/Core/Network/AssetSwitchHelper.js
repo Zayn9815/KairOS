@@ -1,12 +1,12 @@
-// Kairos v2 — Client-World DOM Observer, Asset Switcher & Auto Scroll-Back
+// KairOS v2.1 — Client-World DOM Observer, Asset Switcher & Fallback Scroll-Back
 // Injected strictly into WKContentWorld.defaultClient (.atDocumentEnd, forMainFrameOnly: true).
 // Zero globals are exposed to Quotex / Cloudflare in WKContentWorld.page.
 //
 // STRICT NON-AUTO-TRADING FIREWALL:
 // - Never touches Call/Put buttons, stake inputs, expiry controls, or order frames.
 // - Asset switching runs ONLY on explicit user tap.
-// - Scroll-back runs strictly as passive chart pan/zoom on the largest chart <canvas>
-//   and immediately yields on any trusted user pointer/touch/mouse/wheel event.
+// - Scroll-back is strictly a touch-first fallback gated behind active history/load failure
+//   and yields immediately on any trusted user touchstart/touchmove/visibilitychange event.
 
 (function () {
   "use strict";
@@ -55,6 +55,233 @@
     return new Promise(function (resolve) {
       setTimeout(resolve, ms);
     });
+  }
+
+  function readControlValue(el) {
+    if (!el) return null;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      const v = typeof el.value === "string" ? el.value.trim().replace(/\s+/g, " ") : "";
+      if (v.length > 0 && v.length <= 120) return v;
+    }
+    if (typeof el.getAttribute === "function") {
+      const attrVal = el.getAttribute("value");
+      if (attrVal && attrVal.trim().length > 0 && attrVal.trim().length <= 120) {
+        return attrVal.trim().replace(/\s+/g, " ");
+      }
+      const ariaVal = el.getAttribute("aria-valuenow");
+      if (ariaVal && ariaVal.trim().length > 0 && ariaVal.trim().length <= 120) {
+        return ariaVal.trim().replace(/\s+/g, " ");
+      }
+    }
+    const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
+    if (txt.length > 0 && txt.length <= 120) {
+      return txt;
+    }
+    return null;
+  }
+
+  function queryFirstValue(selectors, root) {
+    const scope = root || document;
+    for (let i = 0; i < selectors.length; i++) {
+      try {
+        const el = scope.querySelector(selectors[i]);
+        const val = readControlValue(el);
+        if (val) return val;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  // MARK: - 3-Tier Canonical Symbol Mapper
+
+  const TIER1_EXACT_OVERRIDES = {
+    "usd/brl (otc)": "BRLUSD_otc",
+    "usd/brl": "BRLUSD",
+    "bitcoin (otc)": "BTCUSD_otc",
+    "bitcoin": "BTCUSD",
+    "ethereum (otc)": "ETHUSD_otc",
+    "ethereum": "ETHUSD",
+    "litecoin (otc)": "LTCUSD_otc",
+    "litecoin": "LTCUSD",
+    "ripple (otc)": "XRPUSD_otc",
+    "ripple": "XRPUSD",
+    "gold (otc)": "XAUUSD_otc",
+    "gold": "XAUUSD",
+    "silver (otc)": "XAGUSD_otc",
+    "silver": "XAGUSD",
+    "uscrude (otc)": "USCrude_otc",
+    "uscrude": "USCrude",
+    "crude oil (otc)": "USCrude_otc",
+    "crude oil": "USCrude",
+    "ukbrent (otc)": "UKBrent_otc",
+    "ukbrent": "UKBrent",
+    "brent (otc)": "UKBrent_otc",
+    "brent": "UKBrent",
+    "dow jones (otc)": "US30_otc",
+    "dow jones": "US30",
+    "nasdaq (otc)": "NAS100_otc",
+    "nasdaq": "NAS100",
+    "nasdaq 100 (otc)": "NAS100_otc",
+    "nasdaq 100": "NAS100",
+    "s&p 500 (otc)": "SPX500_otc",
+    "s&p 500": "SPX500",
+    "ftse 100 (otc)": "UK100_otc",
+    "ftse 100": "UK100",
+    "dax (otc)": "GER40_otc",
+    "dax": "GER40",
+    "apple (otc)": "AAPL_otc",
+    "apple": "AAPL",
+    "microsoft (otc)": "MSFT_otc",
+    "microsoft": "MSFT",
+    "tesla (otc)": "TSLA_otc",
+    "tesla": "TSLA",
+    "amazon (otc)": "AMZN_otc",
+    "amazon": "AMZN",
+    "google (otc)": "GOOGL_otc",
+    "google": "GOOGL",
+    "meta (otc)": "META_otc",
+    "meta": "META",
+    "facebook (otc)": "FB_otc",
+    "facebook": "FB",
+    "netflix (otc)": "NFLX_otc",
+    "netflix": "NFLX",
+    "nvidia (otc)": "NVDA_otc",
+    "nvidia": "NVDA",
+    "boeing (otc)": "BA_otc",
+    "boeing": "BA",
+    "intel (otc)": "INTC_otc",
+    "intel": "INTC",
+    "johnson & johnson (otc)": "JNJ_otc",
+    "johnson & johnson": "JNJ",
+    "mcdonald's (otc)": "MCD_otc",
+    "mcdonald's": "MCD",
+    "pfizer (otc)": "PFE_otc",
+    "pfizer": "PFE",
+    "american express (otc)": "AXP_otc",
+    "american express": "AXP",
+    "visa (otc)": "V_otc",
+    "visa": "V",
+  };
+
+  function mapCanonicalSymbol(rawLabel) {
+    if (!rawLabel || typeof rawLabel !== "string") return null;
+    const cleaned = rawLabel.replace(/\s+/g, " ").trim();
+    if (!cleaned) return null;
+
+    // Tier 1: Exact known asset overrides
+    const low = cleaned.toLowerCase();
+    if (TIER1_EXACT_OVERRIDES[low]) {
+      return TIER1_EXACT_OVERRIDES[low];
+    }
+
+    const isOTC = /\(\s*otc\s*\)/i.test(cleaned) || /_otc$/i.test(cleaned) || /\botc\b/i.test(cleaned);
+    const strippedBase = cleaned
+      .replace(/\(\s*otc\s*\)/gi, "")
+      .replace(/_otc$/gi, "")
+      .replace(/\botc\b/gi, "")
+      .trim();
+
+    // Tier 2: Algorithmic FX pair normalizer (e.g. "EUR/USD (OTC)" -> "EURUSD_otc")
+    const fxMatch = strippedBase.match(/^([A-Za-z]{3})\s*[\/\- ]\s*([A-Za-z]{3})$/);
+    if (fxMatch) {
+      const pair = (fxMatch[1] + fxMatch[2]).toUpperCase();
+      return isOTC ? pair + "_otc" : pair;
+    }
+
+    // Tier 3: Sanitized uppercase fallback preserving "_otc"
+    const sanitized = strippedBase.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!sanitized) return null;
+    return isOTC ? sanitized + "_otc" : sanitized;
+  }
+
+  function parsePayoutPct(text) {
+    if (!text) return null;
+    const match = String(text).match(/(\d{1,3}(?:[.,]\d{1,2})?)\s*%/);
+    if (!match) return null;
+    const normalized = match[1].replace(",", ".");
+    const val = parseFloat(normalized);
+    if (!Number.isFinite(val) || val < 1 || val > 100) return null;
+    return val;
+  }
+
+  function parseTimeframeSeconds(text) {
+    if (!text) return null;
+    const m = String(text).trim().match(/^(\d{1,2})\s*([smhdSMHD])$/);
+    if (!m) return null;
+    const qty = parseInt(m[1], 10);
+    if (!Number.isFinite(qty) || qty <= 0) return null;
+    const unit = m[2].toLowerCase();
+    if (unit === "s") return qty;
+    if (unit === "m") return qty * 60;
+    if (unit === "h") return qty * 3600;
+    if (unit === "d") return qty * 86400;
+    return null;
+  }
+
+  function parseDurationSeconds(expiryText, expiryMode) {
+    if (!expiryText) return null;
+    const trimmed = expiryText.trim();
+    const hms = trimmed.match(/^(\d{1,2}):(\d{2}):(\d{2})$/);
+    if (hms) {
+      const h = parseInt(hms[1], 10);
+      const m = parseInt(hms[2], 10);
+      const s = parseInt(hms[3], 10);
+      const total = h * 3600 + m * 60 + s;
+      return total > 0 ? total : null;
+    }
+    if (expiryMode === "timer") {
+      const ms = trimmed.match(/^(\d{1,2}):(\d{2})$/);
+      if (ms) {
+        const m = parseInt(ms[1], 10);
+        const s = parseInt(ms[2], 10);
+        const total = m * 60 + s;
+        return total > 0 ? total : null;
+      }
+    }
+    return parseTimeframeSeconds(trimmed);
+  }
+
+  function parseDomLivePrice(text) {
+    if (!text || typeof text !== "string") return null;
+    const trimmed = text.trim();
+    // Reject percentages, MM:SS timers, and currency balances
+    if (trimmed.includes("%") || trimmed.includes(":")) return null;
+    if (/[$€£¥₹₽]/.test(trimmed)) return null;
+    if (!/^\d+(?:[.,]\d+)?$/.test(trimmed.replace(/\s+/g, ""))) return null;
+    const normalized = trimmed.replace(/\s+/g, "").replace(",", ".");
+    const val = parseFloat(normalized);
+    if (!Number.isFinite(val) || val <= 0) return null;
+    return val;
+  }
+
+  function parseCandleCountdownSec(text) {
+    if (!text || typeof text !== "string") return null;
+    const trimmed = text.trim();
+    const mmss = trimmed.match(/^(\d{1,2}):(\d{2})$/);
+    if (mmss) {
+      const total = parseInt(mmss[1], 10) * 60 + parseInt(mmss[2], 10);
+      return total >= 0 && total <= 3600 ? total : null;
+    }
+    const secOnly = trimmed.match(/^(\d{1,2})s$/i);
+    if (secOnly) {
+      const s = parseInt(secOnly[1], 10);
+      return s >= 0 && s <= 60 ? s : null;
+    }
+    return null;
+  }
+
+  function parseValidatedSentimentCallRatio(text) {
+    if (!text || typeof text !== "string") return null;
+    const matches = Array.from(text.matchAll(/(\d{1,3}(?:[.,]\d{1,2})?)\s*%/g));
+    if (matches.length < 2) return null;
+    const buyPct = parseFloat(matches[0][1].replace(",", "."));
+    const sellPct = parseFloat(matches[1][1].replace(",", "."));
+    if (!Number.isFinite(buyPct) || !Number.isFinite(sellPct)) return null;
+    if (buyPct < 0 || buyPct > 100 || sellPct < 0 || sellPct > 100) return null;
+    const sum = buyPct + sellPct;
+    if (sum < 95 || sum > 105) return null;
+    return buyPct / 100.0;
   }
 
   function waitForElement(selector, timeoutMs, root) {
@@ -110,14 +337,16 @@
         }
       });
 
-      const target = root || document.body || document.documentElement;
-      if (target) {
-        observer.observe(target, { childList: true, subtree: true, characterData: true });
+      if (root) {
+        observer.observe(root, { childList: true, subtree: true, characterData: true });
+      } else {
+        clearTimeout(timer);
+        resolve();
       }
     });
   }
 
-  // MARK: - 1. Bounded MutationObserver Asset Switcher
+  // MARK: - 1. Scoped Asset Switcher (Zero document fallback, Zero bare tr/li clicks)
 
   async function switchAsset(targetDisplayName, targetSymbol, addButtonSelector, searchInputSelector) {
     const wantedDisplay = normalizeLabel(targetDisplayName);
@@ -130,33 +359,37 @@
     }
 
     const searchInput = await waitForElement(searchInputSelector, 900, document);
-    const popoverRoot =
-      (searchInput &&
-        (searchInput.closest(
-          "[class*='asset-select__dropdown'], [class*='popover'], [class*='modal'], [class*='dropdown'], [role='dialog']"
-        ) ||
-          searchInput.parentElement?.parentElement)) ||
-      document;
-
-    if (searchInput) {
-      const query = String(targetDisplayName || "")
-        .replace(/\s*\(OTC\)\s*/i, "")
-        .trim();
-      const nativeSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype,
-        "value"
-      )?.set;
-      if (nativeSetter) {
-        nativeSetter.call(searchInput, query);
-      } else {
-        searchInput.value = query;
-      }
-      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-      await waitForDomChange(popoverRoot, 450);
+    if (!searchInput) {
+      return { switched: false, reason: "Asset search popover did not open" };
     }
 
+    const popoverRoot =
+      searchInput.closest(
+        "[class*='asset-select__dropdown'], [class*='assets-table'], [class*='popover'], [class*='modal'], [class*='dropdown'], [role='dialog']"
+      ) || searchInput.parentElement?.parentElement;
+
+    if (!popoverRoot || popoverRoot === document || popoverRoot === document.body) {
+      return { switched: false, reason: "Scoped asset popover container not found" };
+    }
+
+    const query = String(targetDisplayName || "")
+      .replace(/\s*\(OTC\)\s*/i, "")
+      .trim();
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value"
+    )?.set;
+    if (nativeSetter) {
+      nativeSetter.call(searchInput, query);
+    } else {
+      searchInput.value = query;
+    }
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForDomChange(popoverRoot, 450);
+
+    // Strictly scoped asset-list rows only (no bare tr/li clicks)
     const itemSelector =
-      "[class*='asset-select__item'], [class*='assets-table__item'], [role='option'], tr, li";
+      "[class*='asset-select__item'], [class*='assets-table__item'], [class*='asset-row'], [role='option']";
     const candidates = Array.from(popoverRoot.querySelectorAll(itemSelector));
     const baseNeedle = wantedDisplay.replace(/\s*\(otc\)\s*/g, "").trim();
 
@@ -175,82 +408,100 @@
     return { switched: false, reason: "Matching asset row not found" };
   }
 
-  // MARK: - 2. 250ms-Debounced 3-Tier Read-Only DOM Observer
+  // MARK: - 2. Scoped Leading+Trailing Throttled Read-Only DOM Observer
 
-  let domDebounceTimer = null;
-  let lastDomStateDigest = "";
-  let lastSentimentDigest = "";
+  let lastDomSnapshot = null;
+  let lastThrottleEmitMs = 0;
+  let trailingTimer = null;
+  let attachedObservers = [];
+  const THROTTLE_MS = 300;
+  const VISIBLE_POLL_MS = 1500;
 
-  function parseCallRatioFromText(text) {
-    const matches = String(text || "").match(/(\d{1,3})\s*%/g);
-    if (!matches || matches.length === 0) return null;
-    const firstPct = parseInt(matches[0], 10);
-    if (!Number.isFinite(firstPct) || firstPct < 0 || firstPct > 100) return null;
-    return firstPct / 100.0;
-  }
-
-  function queryFirstText(selectors) {
-    for (let i = 0; i < selectors.length; i++) {
-      const el = document.querySelector(selectors[i]);
-      if (el) {
-        const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
-        if (txt.length > 0 && txt.length <= 120) {
-          return txt;
-        }
-      }
+  function shallowEqualSnapshot(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const k = keysA[i];
+      if (a[k] !== b[k]) return false;
     }
-    return null;
+    return true;
   }
 
   function sampleDomState() {
     try {
       if (!document || !document.body) return;
 
-      // Tier 1: Active asset & payout
-      const assetLabel = queryFirstText([
+      // Active asset & canonical symbol
+      const assetLabel = queryFirstValue([
         "[class*='tab__label'][class*='active']",
+        "[class*='tab'][class*='active'] [class*='label']",
         "[class*='asset-select__button']",
         "[class*='current-asset']",
         "[data-testid*='asset']",
       ]);
+      const symbol = mapCanonicalSymbol(assetLabel);
 
-      const payoutText = queryFirstText([
+      // Payout (supports decimal percentages e.g. 87.5%)
+      const payoutText = queryFirstValue([
         "[class*='profit'][class*='percent']",
         "[class*='payout']",
         "[class*='tab__payout']",
       ]);
-      let payoutPct = null;
-      if (payoutText) {
-        const pm = payoutText.match(/(\d{2,3})(?:\.\d+)?\s*%/);
-        if (pm) {
-          const val = parseFloat(pm[1]);
-          if (Number.isFinite(val) && val >= 1 && val <= 100) {
-            payoutPct = val;
-          }
-        }
-      }
+      const payoutPct = parsePayoutPct(payoutText);
 
-      // Tier 2: Expiry & account mode
-      const expiryText = queryFirstText([
+      // Separate chart timeframe from deal expiry
+      const chartTimeframeText = queryFirstValue([
+        "[class*='timeframe'] [class*='active']",
+        "[class*='chart-timeframe']",
+        "[class*='trading-chart-settings__item--timeframe']",
+        "[data-testid*='timeframe']",
+      ]);
+      const chartTimeframeSec = parseTimeframeSeconds(chartTimeframeText);
+
+      const expiryText = queryFirstValue([
         "[class*='section-deal__time'] input",
+        "[class*='expiration'] input",
         "[class*='expiration'] [class*='value']",
+        "[class*='section-deal__time'] [class*='value']",
         "[class*='section-deal__time']",
       ]);
       let expiryMode = null;
       if (expiryText) {
-        if (/^\d{2}:\d{2}:\d{2}$/.test(expiryText)) {
+        if (/^\d{1,2}:\d{2}:\d{2}$/.test(expiryText)) {
           expiryMode = "timer";
-        } else if (/^\d{2}:\d{2}$/.test(expiryText)) {
+        } else if (/^\d{1,2}:\d{2}$/.test(expiryText)) {
           expiryMode = "time";
         }
       }
+      const durationSec = parseDurationSeconds(expiryText, expiryMode);
 
-      const balanceText = queryFirstText([
+      // Live price from chart ticker (rejecting %, timers, currency balances)
+      const rawPriceText = queryFirstValue([
+        "[class*='chart-price']",
+        "[class*='current-price']",
+        "[class*='quote-price']",
+        "[class*='ticker-price']",
+      ]);
+      const domLivePrice = parseDomLivePrice(rawPriceText);
+
+      // Candle close countdown (if displayed on chart)
+      const rawCountdownText = queryFirstValue([
+        "[class*='candle-timer']",
+        "[class*='bar-countdown']",
+        "[class*='chart-countdown']",
+      ]);
+      const candleCountdownSec = parseCandleCountdownSec(rawCountdownText);
+
+      // Account mode & balance
+      const balanceText = queryFirstValue([
         "[class*='usermenu__info-balance']",
         "[class*='header__balance']",
         "[class*='balance']",
       ]);
-      const accountLabel = queryFirstText([
+      const accountLabel = queryFirstValue([
         "[class*='usermenu__info-name']",
         "[class*='account-type']",
       ]);
@@ -261,40 +512,34 @@
         else if (low.includes("live") || low.includes("real")) isDemo = false;
       }
 
-      // Tier 3: Read-only retail sentiment bar
-      const sentimentText = queryFirstText([
+      // Validated Buy/Sell sentiment (95 <= buyPct + sellPct <= 105) folded into dom_state
+      const sentimentText = queryFirstValue([
         "[class*='traders-mood']",
         "[class*='sentiment']",
         "[class*='mood']",
         "[class*='deal-bar']",
         "[data-sentiment]",
       ]);
-      const crowdCallRatio = sentimentText ? parseCallRatioFromText(sentimentText) : null;
-
-      if (sentimentText && sentimentText !== lastSentimentDigest) {
-        lastSentimentDigest = sentimentText;
-        postClientEnvelope("dom_sentiment_probe", {
-          eventTag: "dom_sentiment",
-          text: sentimentText,
-          crowdCallRatio: crowdCallRatio,
-          assetLabel: assetLabel,
-          monotonicSec: monotonicSeconds(),
-          epochMs: Date.now(),
-        });
-      }
+      const crowdCallRatio = parseValidatedSentimentCallRatio(sentimentText);
 
       const snapshot = {
+        symbol: symbol,
         assetLabel: assetLabel,
         payoutPct: payoutPct,
+        chartTimeframeText: chartTimeframeText,
+        chartTimeframeSec: chartTimeframeSec,
         expiryMode: expiryMode,
         expiryText: expiryText,
+        durationSec: durationSec,
+        domLivePrice: domLivePrice,
+        candleCountdownSec: candleCountdownSec,
         isDemo: isDemo,
         balanceText: balanceText,
         crowdCallRatio: crowdCallRatio,
       };
-      const digest = JSON.stringify(snapshot);
-      if (digest !== lastDomStateDigest) {
-        lastDomStateDigest = digest;
+
+      if (!shallowEqualSnapshot(snapshot, lastDomSnapshot)) {
+        lastDomSnapshot = snapshot;
         postClientEnvelope("dom_state", {
           eventTag: "dom_state",
           snapshot: snapshot,
@@ -307,27 +552,85 @@
     }
   }
 
-  function scheduleDomSample() {
-    if (domDebounceTimer !== null) {
-      clearTimeout(domDebounceTimer);
-    }
-    domDebounceTimer = setTimeout(function () {
-      domDebounceTimer = null;
+  function scheduleThrottledDomSample() {
+    const now = Date.now();
+    const elapsed = now - lastThrottleEmitMs;
+    if (elapsed >= THROTTLE_MS) {
+      if (trailingTimer !== null) {
+        clearTimeout(trailingTimer);
+        trailingTimer = null;
+      }
+      lastThrottleEmitMs = now;
       sampleDomState();
-    }, 250);
+    } else if (trailingTimer === null) {
+      trailingTimer = setTimeout(function () {
+        trailingTimer = null;
+        lastThrottleEmitMs = Date.now();
+        sampleDomState();
+      }, THROTTLE_MS - elapsed);
+    }
+  }
+
+  function attachScopedObservers() {
+    for (let i = 0; i < attachedObservers.length; i++) {
+      try {
+        attachedObservers[i].disconnect();
+      } catch (_) {}
+    }
+    attachedObservers = [];
+
+    const containerSelectors = [
+      "[class*='tab']",
+      "[class*='asset-select']",
+      "[class*='section-deal']",
+      "[class*='deal-panel']",
+      "[class*='trading-chart-settings']",
+      "[class*='chart-toolbar']",
+      "[class*='header']",
+    ];
+
+    const roots = [];
+    for (let i = 0; i < containerSelectors.length; i++) {
+      try {
+        const el = document.querySelector(containerSelectors[i]);
+        if (el && roots.indexOf(el) === -1) {
+          roots.push(el);
+        }
+      } catch (_) {}
+    }
+
+    if (roots.length > 0) {
+      for (let i = 0; i < roots.length; i++) {
+        const obs = new MutationObserver(scheduleThrottledDomSample);
+        obs.observe(roots[i], {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["value", "aria-valuenow", "class"],
+        });
+        attachedObservers.push(obs);
+      }
+    }
   }
 
   if (document && document.body) {
-    const domObserver = new MutationObserver(scheduleDomSample);
-    domObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
-    setTimeout(sampleDomState, 400);
+    setTimeout(function () {
+      attachScopedObservers();
+      sampleDomState();
+    }, 400);
+
+    setInterval(function () {
+      if (document.visibilityState === "visible") {
+        if (attachedObservers.length === 0) {
+          attachScopedObservers();
+        }
+        sampleDomState();
+      }
+    }, VISIBLE_POLL_MS);
   }
 
-  // MARK: - 3. Single-Protocol Humanized Auto Scroll-Back Ladder
+  // MARK: - 3. Touch-First Fallback Scroll-Back (Strictly Gated Behind history/load Failure)
 
   const scrollState = {
     active: false,
@@ -361,18 +664,7 @@
     if (!canvas || !proto) return;
 
     try {
-      if (proto === "pointer" && typeof PointerEvent === "function") {
-        canvas.dispatchEvent(
-          new PointerEvent("pointercancel", {
-            bubbles: true,
-            cancelable: true,
-            pointerId: 1,
-            pointerType: "touch",
-            clientX: scrollState.lastX,
-            clientY: scrollState.lastY,
-          })
-        );
-      } else if (proto === "touch" && typeof TouchEvent === "function") {
+      if (proto === "touch" && typeof TouchEvent === "function") {
         canvas.dispatchEvent(
           new TouchEvent("touchcancel", {
             bubbles: true,
@@ -382,13 +674,13 @@
             changedTouches: [],
           })
         );
-      } else if (proto === "mouse" && typeof MouseEvent === "function") {
+      } else if (proto === "pointer" && typeof PointerEvent === "function") {
         canvas.dispatchEvent(
-          new MouseEvent("mouseup", {
+          new PointerEvent("pointercancel", {
             bubbles: true,
             cancelable: true,
-            button: 0,
-            buttons: 0,
+            pointerId: 1,
+            pointerType: "touch",
             clientX: scrollState.lastX,
             clientY: scrollState.lastY,
           })
@@ -400,21 +692,30 @@
     scrollState.activeCanvas = null;
   }
 
-  function handleTrustedUserInput(event) {
-    if (!event || event.isTrusted !== true) return;
-    if (scrollState.active) {
-      scrollState.abortedByUser = true;
-      scrollState.active = false;
-      scrollState.runToken += 1;
-      dispatchCancelForActiveProtocol();
-      const cooldownMs = 5000 + Math.floor(Math.random() * 3000); // 5-8s cooldown
-      scrollState.cooldownUntilMs = Date.now() + cooldownMs;
-      emitScrollbackStatus("aborted_by_user", "User interacted with chart");
-    }
+  function abortScrollback(reason) {
+    if (!scrollState.active) return;
+    scrollState.abortedByUser = true;
+    scrollState.active = false;
+    scrollState.runToken += 1;
+    dispatchCancelForActiveProtocol();
+    const cooldownMs = 5000 + Math.floor(Math.random() * 3000);
+    scrollState.cooldownUntilMs = Date.now() + cooldownMs;
+    emitScrollbackStatus("aborted_by_user", reason || "User interacted with chart");
   }
 
-  ["touchstart", "pointerdown", "mousedown", "wheel"].forEach(function (type) {
+  function handleTrustedUserInput(event) {
+    if (!event || event.isTrusted !== true) return;
+    abortScrollback("User interacted with chart");
+  }
+
+  ["touchstart", "touchmove", "pointerdown"].forEach(function (type) {
     window.addEventListener(type, handleTrustedUserInput, { capture: true, passive: true });
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") {
+      abortScrollback("Tab backgrounded");
+    }
   });
 
   function findLargestChartCanvas() {
@@ -435,11 +736,11 @@
     return best;
   }
 
-  async function dispatchSingleProtocolDrag(canvas, rect, protocol, runToken) {
+  async function dispatchTouchFirstPan(canvas, rect, protocol, runToken) {
     const startX = rect.left + rect.width * 0.24;
     const endX = rect.left + rect.width * 0.78;
     const baseY = rect.top + rect.height * 0.50;
-    const steps = 9 + Math.floor(Math.random() * 6); // 9..14 steps
+    const steps = 9 + Math.floor(Math.random() * 6);
 
     scrollState.activeProtocol = protocol;
     scrollState.activeCanvas = canvas;
@@ -447,63 +748,12 @@
     scrollState.lastY = baseY;
 
     function isAborted() {
-      return !scrollState.active || scrollState.abortedByUser || scrollState.runToken !== runToken;
-    }
-
-    if (protocol === "pointer") {
-      if (typeof PointerEvent !== "function") return false;
-      canvas.dispatchEvent(
-        new PointerEvent("pointerdown", {
-          bubbles: true,
-          cancelable: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType: "touch",
-          button: 0,
-          buttons: 1,
-          clientX: startX,
-          clientY: baseY,
-        })
+      return (
+        !scrollState.active ||
+        scrollState.abortedByUser ||
+        scrollState.runToken !== runToken ||
+        document.visibilityState !== "visible"
       );
-      for (let s = 1; s <= steps; s++) {
-        if (isAborted()) return false;
-        const t = s / steps;
-        const x = startX + (endX - startX) * t;
-        const y = baseY + (Math.random() * 6 - 3); // +-3px jitter
-        scrollState.lastX = x;
-        scrollState.lastY = y;
-        canvas.dispatchEvent(
-          new PointerEvent("pointermove", {
-            bubbles: true,
-            cancelable: true,
-            isPrimary: true,
-            pointerId: 1,
-            pointerType: "touch",
-            button: 0,
-            buttons: 1,
-            clientX: x,
-            clientY: y,
-          })
-        );
-        await sleep(16 + Math.floor(Math.random() * 14));
-      }
-      if (isAborted()) return false;
-      canvas.dispatchEvent(
-        new PointerEvent("pointerup", {
-          bubbles: true,
-          cancelable: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType: "touch",
-          button: 0,
-          buttons: 0,
-          clientX: scrollState.lastX,
-          clientY: scrollState.lastY,
-        })
-      );
-      scrollState.activeProtocol = null;
-      scrollState.activeCanvas = null;
-      return true;
     }
 
     if (protocol === "touch") {
@@ -563,12 +813,15 @@
       return true;
     }
 
-    if (protocol === "mouse") {
-      if (typeof MouseEvent !== "function") return false;
+    if (protocol === "pointer") {
+      if (typeof PointerEvent !== "function") return false;
       canvas.dispatchEvent(
-        new MouseEvent("mousedown", {
+        new PointerEvent("pointerdown", {
           bubbles: true,
           cancelable: true,
+          isPrimary: true,
+          pointerId: 1,
+          pointerType: "touch",
           button: 0,
           buttons: 1,
           clientX: startX,
@@ -577,15 +830,18 @@
       );
       for (let s = 1; s <= steps; s++) {
         if (isAborted()) return false;
-        const frac = s / steps;
-        const x = startX + (endX - startX) * frac;
+        const t = s / steps;
+        const x = startX + (endX - startX) * t;
         const y = baseY + (Math.random() * 6 - 3);
         scrollState.lastX = x;
         scrollState.lastY = y;
         canvas.dispatchEvent(
-          new MouseEvent("mousemove", {
+          new PointerEvent("pointermove", {
             bubbles: true,
             cancelable: true,
+            isPrimary: true,
+            pointerId: 1,
+            pointerType: "touch",
             button: 0,
             buttons: 1,
             clientX: x,
@@ -596,9 +852,12 @@
       }
       if (isAborted()) return false;
       canvas.dispatchEvent(
-        new MouseEvent("mouseup", {
+        new PointerEvent("pointerup", {
           bubbles: true,
           cancelable: true,
+          isPrimary: true,
+          pointerId: 1,
+          pointerType: "touch",
           button: 0,
           buttons: 0,
           clientX: scrollState.lastX,
@@ -613,25 +872,11 @@
     return false;
   }
 
-  function dispatchWheelZoomOutAssist(canvas, rect) {
-    if (typeof WheelEvent !== "function") return;
-    const cx = rect.left + rect.width * 0.50;
-    const cy = rect.top + rect.height * 0.50;
-    for (let i = 0; i < 2; i++) {
-      canvas.dispatchEvent(
-        new WheelEvent("wheel", {
-          bubbles: true,
-          cancelable: true,
-          clientX: cx,
-          clientY: cy,
-          deltaY: 160,
-          deltaMode: 0,
-        })
-      );
-    }
-  }
-
   async function startScrollback(targetBars, initialLoadedBars) {
+    if (document.visibilityState !== "visible") {
+      emitScrollbackStatus("manual_required", "Page not visible");
+      return { started: false, reason: "hidden" };
+    }
     const now = Date.now();
     if (now < scrollState.cooldownUntilMs) {
       emitScrollbackStatus("cooldown", "Waiting after user chart touch");
@@ -653,15 +898,14 @@
       scrollState.loadedBars = initialLoadedBars;
     }
 
-    const protocols = ["pointer", "touch", "mouse"];
+    const protocols = ["touch", "pointer"];
     let protoIdx = 0;
     let unchangedBursts = 0;
-    let wheelAssistUsed = false;
     const startMs = Date.now();
     const maxDurationMs = 15000;
-    const maxBursts = 12;
+    const maxBursts = 10;
 
-    emitScrollbackStatus("running", "Auto scroll-back started");
+    emitScrollbackStatus("running", "Fallback chart pan started");
 
     for (let burst = 1; burst <= maxBursts; burst++) {
       if (!scrollState.active || scrollState.runToken !== token) {
@@ -689,7 +933,7 @@
       const beforeOldest = scrollState.oldestTs;
       const proto = protocols[Math.min(protoIdx, protocols.length - 1)];
 
-      const dispatched = await dispatchSingleProtocolDrag(
+      const dispatched = await dispatchTouchFirstPan(
         currentCanvas.canvas,
         currentCanvas.rect,
         proto,
@@ -704,7 +948,7 @@
         continue;
       }
 
-      const waitMs = 600 + Math.floor(Math.random() * 300); // 600-900ms
+      const waitMs = 600 + Math.floor(Math.random() * 300);
       await sleep(waitMs);
 
       if (!scrollState.active || scrollState.runToken !== token) {
@@ -719,11 +963,6 @@
         emitScrollbackStatus("progress", "Burst " + burst + " loaded " + scrollState.loadedBars + " bars");
       } else {
         unchangedBursts += 1;
-        if (burst === 1 && !wheelAssistUsed) {
-          wheelAssistUsed = true;
-          dispatchWheelZoomOutAssist(currentCanvas.canvas, currentCanvas.rect);
-          await sleep(450);
-        }
         if (protoIdx < protocols.length - 1) {
           protoIdx += 1;
         }

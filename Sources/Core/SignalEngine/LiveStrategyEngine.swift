@@ -30,7 +30,8 @@ public enum LiveStrategyEngine {
         recentTicks: [RawTick] = [],
         requestedExpiry: ExpiryHorizon = .s60,
         serverNow: TimeInterval? = nil,
-        liveNewsShockVeto: String? = nil
+        liveNewsShockVeto: String? = nil,
+        fastStartMinBars: Int = 15
     ) -> ConfluenceEvaluation {
         OrthogonalConfluenceEngine.evaluate(
             symbol: symbol,
@@ -41,7 +42,8 @@ public enum LiveStrategyEngine {
             recentTicks: recentTicks,
             requestedExpiry: requestedExpiry,
             serverNow: serverNow,
-            liveNewsShockVeto: liveNewsShockVeto
+            liveNewsShockVeto: liveNewsShockVeto,
+            fastStartMinBars: fastStartMinBars
         )
     }
 
@@ -53,9 +55,11 @@ public enum LiveStrategyEngine {
         expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator(),
         htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
         recentTicks: [RawTick] = [],
-        liveNewsShockVeto: String? = nil
+        liveNewsShockVeto: String? = nil,
+        fastStartMinBars: Int = 15
     ) -> TechnicalSetupProposal? {
-        guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
+        let minBars = max(10, min(35, fastStartMinBars))
+        guard candles.count >= minBars else { return nil }
         guard regime.session != .rolloverBlackout else { return nil }
 
         var mergedHTF = htfCandlesByTimeframe
@@ -71,7 +75,8 @@ public enum LiveStrategyEngine {
             htfCandlesByTimeframe: mergedHTF,
             recentTicks: recentTicks,
             requestedExpiry: timeframe.isUltraShortManualOnly ? (timeframe == .s5 ? .s5 : .s30) : .s300,
-            liveNewsShockVeto: liveNewsShockVeto
+            liveNewsShockVeto: liveNewsShockVeto,
+            fastStartMinBars: minBars
         )
         if let dir = conf.direction, let strat = conf.primaryStrategyID {
             let labels = conf.alignedItems.map(\.label).joined(separator: " • ")
@@ -84,6 +89,13 @@ public enum LiveStrategyEngine {
                 rationale: "\(conf.tier?.displayLabel ?? "HIGH") (\(conf.confluencePct)%) • \(labels)"
             )
         }
+
+        // Never fall through to legacy v1 strategies if OrthogonalConfluenceEngine issued a hard safety veto
+        if case .hardVeto = conf.noSignalReason {
+            return nil
+        }
+
+        guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
 
         switch timeframe {
         case .s5, .s30:

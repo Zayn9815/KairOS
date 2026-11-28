@@ -258,6 +258,7 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
                 return lockState(for: anchor)
             } else {
                 activeAnchor = nil
+                lastFailedStep1Stake = nil
                 let store = ledgerStore
                 Task { try? await store.saveLockoutAnchor(nil) }
             }
@@ -330,21 +331,25 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
         // Mode B Step-2 tilt lockout: user escalates stake after a failed Step-1 recovery
         if recoveryPolicy == .oneStepRecovery,
            let failedStep1 = lastFailedStep1Stake,
-           failedStep1 > 0,
-           stake > failedStep1 * 1.05
+           failedStep1 > 0
         {
-            let anchor = LockoutAnchorValidator.makeAnchor(
-                durationSec: Self.tiltBreakerCooldownSeconds,
-                reason: .recoveryStep2TiltLockout,
-                nowServerEpoch: nowServerEpoch
-            )
-            activeAnchor = anchor
-            recoveryStep = .base
-            pendingRecoveryContext = nil
-            lastFailedStep1Stake = nil
-            try await ledgerStore.saveLockoutAnchor(anchor)
-            try await persistDailySummary(utcDay: utcDay)
-            return .cooldownLocked(anchor: anchor)
+            if stake > failedStep1 * 1.05 {
+                let anchor = LockoutAnchorValidator.makeAnchor(
+                    durationSec: Self.tiltBreakerCooldownSeconds,
+                    reason: .recoveryStep2TiltLockout,
+                    nowServerEpoch: nowServerEpoch
+                )
+                activeAnchor = anchor
+                recoveryStep = .base
+                pendingRecoveryContext = nil
+                lastFailedStep1Stake = nil
+                try await ledgerStore.saveLockoutAnchor(anchor)
+                try await persistDailySummary(utcDay: utcDay)
+                return .cooldownLocked(anchor: anchor)
+            } else {
+                // Normal non-escalated base trade after failed Step-1 clears the Step-2 watch
+                lastFailedStep1Stake = nil
+            }
         }
 
         // Mode B same-symbol Step-1 tracking vs Anti-Martingale Tilt Breaker
@@ -354,10 +359,16 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
         {
             let sameSymbol = symbol.isEmpty || pending.symbol.isEmpty || pending.symbol == symbol
             let maxAllowedStep1Stake = pending.baseStake * Self.maxRecoveryMultiplier * 1.05
+            let isNormalBaseStake = stake <= (pending.baseStake * 1.15)
+
             if sameSymbol && stake <= maxAllowedStep1Stake {
-                step1OrderInFlight = true
+                step1OrderInFlight = !isNormalBaseStake || stake >= pending.baseStake * 1.05
+            } else if !sameSymbol && isNormalBaseStake {
+                // Normal 1x base-stake trade on symbol B while Step-1 is pending on symbol A:
+                // permitted without triggering 45m tilt lockout.
+                step1OrderInFlight = false
             } else {
-                // Exceeded Step-1 cap or wrong-symbol escalation -> Step-2 tilt lockout
+                // Exceeded 2.30x Step-1 cap or unauthorized escalated martingale -> 45m Step-2 tilt lockout
                 let anchor = LockoutAnchorValidator.makeAnchor(
                     durationSec: Self.tiltBreakerCooldownSeconds,
                     reason: .recoveryStep2TiltLockout,
@@ -419,10 +430,21 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
         profit: Double,
         isWin: Bool,
         equity: Double,
-        nowServerEpoch: TimeInterval?
+        nowServerEpoch: TimeInterval?,
+        payoutDecimal: Double = 0.85,
+        pCal: Double = 0.60,
+        p2Bar: Double? = 0.84,
+        effectiveConfirmations: Int = 4
     ) async throws -> SessionRiskState {
         let epoch = nowServerEpoch ?? Date().timeIntervalSince1970
         let utcDay = LedgerStore<Mode>.utcDayString(for: epoch)
+        if !trackedUTCDay.isEmpty && utcDay != trackedUTCDay {
+            let preTradeEquity = equity > 0 ? max(1.0, equity - profit) : currentEquity
+            resetForNewUTCDay(utcDay: utcDay, equity: preTradeEquity)
+        } else if trackedUTCDay.isEmpty {
+            trackedUTCDay = utcDay
+        }
+
         if startingEquity <= 0 && equity > 0 {
             startingEquity = max(1.0, equity - profit)
         }
@@ -453,7 +475,7 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
             }
 
             if recoveryPolicy == .oneStepRecovery {
-                if step1OrderInFlight || recoveryStep == .step1 {
+                if step1OrderInFlight || (recoveryStep == .step1 && (symbol.isEmpty || pendingRecoveryContext?.symbol == symbol)) {
                     // Failed Step-1 recovery -> 15m cooldown, reset to base, arm Step-2 tilt watch
                     failedStep1JustNow = true
                     step1OrderInFlight = false
@@ -461,20 +483,36 @@ public actor SessionRiskGuard<Mode: LedgerMode>: SessionRiskGuarding {
                     pendingRecoveryContext = nil
                     lastFailedStep1Stake = lossMagnitude
                 } else {
-                    // Base loss in Mode B -> arm same-symbol Step-1 recovery context (if bankroll > 0)
-                    let bankroll = min(startingEquity, currentEquity)
-                    if bankroll > 0 && lossMagnitude > 0 {
-                        recoveryStep = .step1
+                    // Base loss in Mode B -> validate via evaluateRecoveryStep1Eligibility before arming .step1
+                    lastFailedStep1Stake = nil
+                    let tentativeMult = min(Self.maxRecoveryMultiplier, (1.0 + max(0.50, payoutDecimal)) / max(0.50, payoutDecimal))
+                    recoveryStep = .step1
+                    pendingRecoveryContext = PendingRecoveryContext(
+                        symbol: symbol,
+                        baseStake: lossMagnitude,
+                        recommendedMultiplier: tentativeMult
+                    )
+                    let decision = evaluateRecoveryStep1Eligibility(
+                        symbol: symbol,
+                        payoutDecimal: payoutDecimal,
+                        pCal: pCal,
+                        p2Bar: p2Bar,
+                        effectiveConfirmations: effectiveConfirmations,
+                        baseStake: lossMagnitude
+                    )
+                    if decision.isEligible, let approvedMult = decision.multiplier {
                         pendingRecoveryContext = PendingRecoveryContext(
                             symbol: symbol,
                             baseStake: lossMagnitude,
-                            recommendedMultiplier: min(Self.maxRecoveryMultiplier, 2.20)
+                            recommendedMultiplier: approvedMult
                         )
                     } else {
                         recoveryStep = .base
                         pendingRecoveryContext = nil
                     }
                 }
+            } else {
+                lastFailedStep1Stake = nil
             }
         }
 

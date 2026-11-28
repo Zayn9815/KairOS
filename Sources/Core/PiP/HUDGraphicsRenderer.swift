@@ -5,9 +5,10 @@ import UIKit
 
 /// Pure CoreGraphics `480 x 270` (strict 16:9) Arctic Glass & Sapphire PiP HUD frame drawer.
 /// Draws directly into IOSurface-backed `CVPixelBuffer` memory with zero SwiftUI/UIKit layout overhead.
+@MainActor
 public enum HUDGraphicsRenderer {
-    public static let width = 480
-    public static let height = 270
+    public nonisolated static let width = 480
+    public nonisolated static let height = 270
 
     public static func render(
         model: HUDRenderModel,

@@ -19,7 +19,8 @@ public enum OTCStrategyEngine {
         recentTicks: [RawTick] = [],
         requestedExpiry: ExpiryHorizon = .s60,
         serverNow: TimeInterval? = nil,
-        crowdTrapReading: CrowdTrapReading? = nil
+        crowdTrapReading: CrowdTrapReading? = nil,
+        fastStartMinBars: Int = 15
     ) -> ConfluenceEvaluation {
         OrthogonalConfluenceEngine.evaluate(
             symbol: symbol,
@@ -30,7 +31,8 @@ public enum OTCStrategyEngine {
             recentTicks: recentTicks,
             requestedExpiry: requestedExpiry,
             serverNow: serverNow,
-            crowdTrapReading: crowdTrapReading
+            crowdTrapReading: crowdTrapReading,
+            fastStartMinBars: fastStartMinBars
         )
     }
 
@@ -43,9 +45,11 @@ public enum OTCStrategyEngine {
         higherTimeframeCandles: [ClosedCandle] = [],
         expiryCalculator: BinaryExpiryCalculator = BinaryExpiryCalculator(),
         htfCandlesByTimeframe: [Timeframe: [ClosedCandle]] = [:],
-        recentTicks: [RawTick] = []
+        recentTicks: [RawTick] = [],
+        fastStartMinBars: Int = 15
     ) -> TechnicalSetupProposal? {
-        guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
+        let minBars = max(10, min(35, fastStartMinBars))
+        guard candles.count >= minBars else { return nil }
         guard toxicReading.score < OTCToxicPairRadar.toxicAutoSkipThreshold else { return nil }
 
         // Caution band (35...64) raises minimum setupQualityScore from 75 to 85 (or N_eff >= 4)
@@ -64,7 +68,8 @@ public enum OTCStrategyEngine {
             htfCandlesByTimeframe: mergedHTF,
             recentTicks: recentTicks,
             requestedExpiry: timeframe.isUltraShortManualOnly ? (timeframe == .s5 ? .s5 : .s30) : .s300,
-            crowdTrapReading: crowdTrapReading
+            crowdTrapReading: crowdTrapReading,
+            fastStartMinBars: minBars
         )
         if let dir = conf.direction, let strat = conf.primaryStrategyID {
             let passesCautionBand = (toxicReading.band != .caution) || (conf.effectiveConfirmations >= 4)
@@ -81,6 +86,12 @@ public enum OTCStrategyEngine {
             }
         }
 
+        // Never fall through to legacy v1 strategies if OrthogonalConfluenceEngine issued a hard safety veto
+        if case .hardVeto = conf.noSignalReason {
+            return nil
+        }
+
+        guard candles.count >= 30, !regime.isPinRiskBlocked else { return nil }
         guard timeframe.rawValue >= Timeframe.m1.rawValue && timeframe.rawValue <= Timeframe.m10.rawValue else {
             return nil
         }
@@ -246,7 +257,8 @@ public enum OTCStrategyEngine {
             && (42.0...58.0).contains(rsi14[idx])
             && rsi14[idx] >= rsi14[prev]
         {
-            guard !crowdTrap.blocks(direction: .call, hasConfirmedSweepReclaimWick: true) else {
+            let hasSweepWick = OTCCrowdTrapShield.hasConfirmedSweepReclaimWick(candle: bar, direction: .call)
+            guard !crowdTrap.blocks(direction: .call, hasConfirmedSweepReclaimWick: hasSweepWick) else {
                 return nil
             }
             let score = min(100.0, 78.0 + max(0.0, (38.2 - regime.chop14) * 0.6) + (macroBias > 0 ? 6.0 : 0.0))
@@ -256,7 +268,7 @@ public enum OTCStrategyEngine {
                 direction: .call,
                 desiredExpiry: desired,
                 setupQualityScore: score,
-                hasConfirmedSweepReclaimWick: true,
+                hasConfirmedSweepReclaimWick: hasSweepWick,
                 rationale: "OTC persistent drift continuation (CALL) + Kalman velocity + expanding EMA(9/20)"
             )
         }
@@ -271,7 +283,8 @@ public enum OTCStrategyEngine {
             && (42.0...58.0).contains(rsi14[idx])
             && rsi14[idx] <= rsi14[prev]
         {
-            guard !crowdTrap.blocks(direction: .put, hasConfirmedSweepReclaimWick: true) else {
+            let hasSweepWick = OTCCrowdTrapShield.hasConfirmedSweepReclaimWick(candle: bar, direction: .put)
+            guard !crowdTrap.blocks(direction: .put, hasConfirmedSweepReclaimWick: hasSweepWick) else {
                 return nil
             }
             let score = min(100.0, 78.0 + max(0.0, (38.2 - regime.chop14) * 0.6) + (macroBias < 0 ? 6.0 : 0.0))
@@ -281,7 +294,7 @@ public enum OTCStrategyEngine {
                 direction: .put,
                 desiredExpiry: desired,
                 setupQualityScore: score,
-                hasConfirmedSweepReclaimWick: true,
+                hasConfirmedSweepReclaimWick: hasSweepWick,
                 rationale: "OTC persistent drift continuation (PUT) + Kalman velocity + expanding EMA(9/20)"
             )
         }

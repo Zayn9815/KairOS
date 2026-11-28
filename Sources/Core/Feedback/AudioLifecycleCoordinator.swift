@@ -45,6 +45,7 @@ public final class AudioLifecycleCoordinator {
         pipArmed = false
         isSynthAudioActive = false
         requiresManualPiPResume = false
+        isSpeakerMutedForRouteDrop = false
         silentPlayer?.stop()
         silentPlayer = nil
         if isSessionActive {
@@ -122,7 +123,13 @@ public final class AudioLifecycleCoordinator {
         scheduleIdleDeactivation(graceSeconds: graceSeconds)
     }
 
+    /// Explicitly clears route-drop speaker mute when the user triggers an audio preview.
+    public func clearRouteDropMuteForUserPreview() {
+        isSpeakerMutedForRouteDrop = false
+    }
+
     public func handleForegroundActive() {
+        isSpeakerMutedForRouteDrop = false
         if pipArmed && !isSessionActive {
             startSilentAudioSession()
         } else if !pipArmed && !isSynthAudioActive && isSessionActive {
@@ -145,8 +152,8 @@ public final class AudioLifecycleCoordinator {
     private func startSilentAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            // Upgrade directly to .playback without calling setActive(false)
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            // Upgrade directly to exclusive .playback (no .mixWithOthers so iOS PiP remains eligible)
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
 
             if silentPlayer == nil {

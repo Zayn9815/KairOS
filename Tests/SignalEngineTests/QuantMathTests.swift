@@ -299,4 +299,410 @@ final class QuantMathTests: XCTestCase {
         }
         return out
     }
+
+    // MARK: - 6. Tier 1 Fast-Start (N = 10, 15, 20), Miller-Madow PE_3, Adaptive zLow & EMA Tick Imbalance
+
+    func testFastStartTier1MathAndConfidenceCaps() {
+        for n in [10, 15, 20] {
+            let bars = makeSyntheticCandles(count: n, trending: true, seed: UInt64(100 + n))
+            let closes = ContiguousArray(bars.map(\.close))
+
+            // Zero-NaN Miller-Madow bias-corrected PE_3
+            let pe = QuantMathEngine.permutationEntropy(closes: closes)
+            XCTAssertTrue(pe.normalizedEntropy.isFinite, "PE_3 must be finite at N=\(n)")
+            XCTAssertGreaterThanOrEqual(pe.normalizedEntropy, 0.0)
+            XCTAssertLessThanOrEqual(pe.normalizedEntropy, 1.0)
+            XCTAssertFalse(pe.isEntropyVetoed, "Clean trending bars must not trigger tie-fraction hard veto at N=\(n)")
+
+            // Adaptive computeZLow
+            let zLow = QuantMathEngine.computeZLow(closes: closes, period: min(14, closes.count))
+            XCTAssertTrue(zLow.isFinite, "Adaptive computeZLow must be finite at N=\(n)")
+
+            // EMA tick imbalance over bullish rising ticks
+            let ticks: [RawTick] = (0..<12).map { idx in
+                RawTick(
+                    symbol: "EURUSD",
+                    serverTimestamp: 1_750_000_000 + Double(idx),
+                    monotonicArrivalSec: Double(idx) * 0.8,
+                    price: 1.1000 + Double(idx) * 0.00015,
+                    source: .sniffer
+                )
+            }
+            let (imbalance, thetaNorm) = QuantMathEngine.computeEMATickImbalance(ticks: ticks)
+            XCTAssertTrue(imbalance.isFinite)
+            XCTAssertTrue(thetaNorm.isFinite)
+            XCTAssertGreaterThan(imbalance, 0.5)
+            XCTAssertGreaterThan(thetaNorm, 0.0)
+
+            // RegimeClassifier with fastStartMinBars: 15
+            let regime15 = RegimeClassifier.classify(
+                candles: bars,
+                timeframe: .m1,
+                marketKind: .live,
+                fastStartMinBars: 15
+            )
+            if n < 15 {
+                XCTAssertEqual(regime15.warmupTier, .cold)
+                XCTAssertTrue(regime15.isPinRiskBlocked)
+            } else {
+                XCTAssertEqual(regime15.warmupTier, .fastStart)
+                XCTAssertEqual(regime15.regimeWeight, 0.60, accuracy: 1e-9)
+                XCTAssertFalse(regime15.isPinRiskBlocked)
+            }
+
+            // RegimeClassifier with fastStartMinBars: 10 unlocks at N=10
+            let regime10 = RegimeClassifier.classify(
+                candles: bars,
+                timeframe: .m1,
+                marketKind: .live,
+                fastStartMinBars: 10
+            )
+            XCTAssertEqual(regime10.warmupTier, .fastStart)
+
+            // OrthogonalConfluenceEngine Fast-Start confidence cap <= 78%
+            let eval = OrthogonalConfluenceEngine.evaluate(
+                symbol: "EURUSD",
+                candles: bars,
+                timeframe: .m1,
+                marketKind: .live,
+                htfCandlesByTimeframe: [:],
+                recentTicks: ticks,
+                requestedExpiry: .s60,
+                serverNow: 1_750_000_000 + Double(n * 60),
+                liveNewsShockVeto: nil,
+                crowdTrapReading: nil,
+                fastStartMinBars: 10
+            )
+            XCTAssertLessThanOrEqual(eval.confluencePct, 78, "Tier 1 Fast-Start must cap confluencePct <= 78% at N=\(n)")
+        }
+    }
+
+    // MARK: - 7. Monotonic Warmup Progression (Cold -> Tier 1 -> Tier 2 -> Tier 3 Uncalibrated)
+
+    func testMonotonicWarmupTierProgressionWithoutBar65Lockout() {
+        let allBars = makeSyntheticCandles(count: 140, trending: true, seed: 303)
+
+        let rCold = RegimeClassifier.classify(candles: Array(allBars.prefix(9)), timeframe: .m1, marketKind: .live, fastStartMinBars: 15)
+        let rTier1 = RegimeClassifier.classify(candles: Array(allBars.prefix(15)), timeframe: .m1, marketKind: .live, fastStartMinBars: 15)
+        let rTier2 = RegimeClassifier.classify(candles: Array(allBars.prefix(35)), timeframe: .m1, marketKind: .live, fastStartMinBars: 15)
+        let rTier3 = RegimeClassifier.classify(candles: Array(allBars.prefix(65)), timeframe: .m1, marketKind: .live, fastStartMinBars: 15)
+
+        XCTAssertEqual(rCold.warmupTier, .cold)
+        XCTAssertEqual(rTier1.warmupTier, .fastStart)
+        XCTAssertEqual(rTier2.warmupTier, .standard)
+        XCTAssertEqual(rTier3.warmupTier, .fullQuant)
+
+        let eval15 = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: Array(allBars.prefix(15)),
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: 1_750_000_000 + 15 * 60,
+            liveNewsShockVeto: nil,
+            crowdTrapReading: nil,
+            fastStartMinBars: 15,
+            calibratedSampleCount: 0
+        )
+        let eval35 = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: Array(allBars.prefix(35)),
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: 1_750_000_000 + 35 * 60,
+            liveNewsShockVeto: nil,
+            crowdTrapReading: nil,
+            fastStartMinBars: 15,
+            calibratedSampleCount: 0
+        )
+        let eval65 = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: Array(allBars.prefix(65)),
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: 1_750_000_000 + 65 * 60,
+            liveNewsShockVeto: nil,
+            crowdTrapReading: nil,
+            fastStartMinBars: 15,
+            calibratedSampleCount: 0
+        )
+
+        XCTAssertLessThanOrEqual(eval15.confluencePct, 78)
+        XCTAssertLessThanOrEqual(eval35.confluencePct, 85)
+        XCTAssertLessThanOrEqual(eval65.confluencePct, 91)
+
+        // Bar 65 uncalibrated must NEVER emit `.uncalibratedShadowOnly` lockout from Confluence Engine
+        if case .uncalibratedShadowOnly = eval65.noSignalReason {
+            XCTFail("Tier 3 uncalibrated at N=65 must not lock out via uncalibratedShadowOnly")
+        }
+    }
+
+    // MARK: - 8. S1 Mean-Reversion Sweep-and-Reclaim Trigger (Fixed zLow on Candle Low)
+
+    func testS1MeanReversionSweepAndReclaimTrigger() {
+        let baseEpoch: TimeInterval = 1_750_000_000
+        var bars: [ClosedCandle] = []
+        // 39 clean oscillating mean-reverting candles around 1.1000 so BB(20, 2.0) is well-defined
+        for i in 0..<39 {
+            let wave = sin(Double(i) * 0.9) * 0.0005
+            let open = 1.1000 + wave
+            let close = 1.1000 - wave * 0.5
+            bars.append(
+                ClosedCandle(
+                    symbol: "EURUSD",
+                    timeframe: .m1,
+                    openTime: baseEpoch + Double(i * 60),
+                    open: open,
+                    high: max(open, close) + 0.00035,
+                    low: min(open, close) - 0.00035,
+                    close: close
+                )
+            )
+        }
+        // Final bar: sweeps deeply below lower BB (low = 1.0972 => zLow <= -2.0), then reclaims bullishly inside BB (close = 1.1002 > bb.lower)
+        bars.append(
+            ClosedCandle(
+                symbol: "EURUSD",
+                timeframe: .m1,
+                openTime: baseEpoch + Double(39 * 60),
+                open: 1.0996,
+                high: 1.1004,
+                low: 1.0972,
+                close: 1.1002
+            )
+        )
+
+        let eval = OrthogonalConfluenceEngine.evaluate(
+            symbol: "EURUSD",
+            candles: bars,
+            timeframe: .m1,
+            marketKind: .live,
+            htfCandlesByTimeframe: [:],
+            recentTicks: [],
+            requestedExpiry: .s60,
+            serverNow: baseEpoch + Double(40 * 60),
+            liveNewsShockVeto: nil,
+            crowdTrapReading: nil,
+            fastStartMinBars: 15
+        )
+
+        let s1Item = eval.allItems.first(where: { $0.family == .quantVolatility && $0.direction == .call })
+        XCTAssertNotNil(s1Item, "Expected S1 sweep-and-reclaim CALL confirmation when bar low sweeps <= -2.0 std and closes back inside BB")
+    }
+
+    // MARK: - 9. Price-Scaled Round-Number Step (BTC 90k, XAUUSD 2800, FX 1.10)
+
+    func testRoundNumberStepScalingForBTCAndXAUUSD() {
+        XCTAssertEqual(OrthogonalConfluenceEngine.roundNumberStep(for: 90_000.0), 500.0, accuracy: 1e-9)
+        XCTAssertEqual(OrthogonalConfluenceEngine.roundNumberStep(for: 2_800.0), 10.0, accuracy: 1e-9)
+        XCTAssertEqual(OrthogonalConfluenceEngine.roundNumberStep(for: 1.1000), 0.0050, accuracy: 1e-9)
+
+        // Verify BTC at 90_125 (125 away from 90_000, > 0.15 * ATR=40 => 6.0) is NOT falsely pin-locked
+        let btcStep = OrthogonalConfluenceEngine.roundNumberStep(for: 90_125.0)
+        let btcNearest = (90_125.0 / btcStep).rounded() * btcStep
+        XCTAssertGreaterThan(abs(90_125.0 - btcNearest), 0.15 * 40.0)
+
+        // Verify XAUUSD at 2_804.0 (4.0 away from 2_800, > 0.15 * ATR=1.5 => 0.225) is NOT falsely pin-locked
+        let xauStep = OrthogonalConfluenceEngine.roundNumberStep(for: 2_804.0)
+        let xauNearest = (2_804.0 / xauStep).rounded() * xauStep
+        XCTAssertGreaterThan(abs(2_804.0 - xauNearest), 0.15 * 1.5)
+    }
+
+    // MARK: - 10. S4 Squeeze Breakout Pin-Risk Exemption in ExposureCorrelationGuard
+
+    func testS4SqueezeBreakoutPassesExposureGuardWhenPinRiskBlocked() {
+        let guardEngine = ExposureCorrelationGuard()
+        let blockedRegime = RegimeSnapshot(
+            regime: .chopOrRandomWalk,
+            hurstH2: 0.50,
+            varianceRatio4: 1.0,
+            zStar4: 0.1,
+            chop14: 58.0,
+            ouHalfLifeBars: nil,
+            ouGamma: nil,
+            kalmanLevel: 1.1000,
+            kalmanVelocity: 0.0002,
+            kalmanVelocityZ: 1.8,
+            sigmaEWMA: 0.0001,
+            sigmaEWMAPercentile: 0.10,
+            isPinRiskBlocked: true,
+            isLowVolBlocked: true,
+            isDojiClusterBlocked: false,
+            session: .london,
+            regimeWeight: 1.0,
+            warmupTier: .fullQuant
+        )
+
+        let s4Bucket = StrategyBucketKey(
+            symbol: "EURUSD",
+            marketKind: .live,
+            signalTimeframe: .m1,
+            expiryHorizon: .s60,
+            strategyID: .s4SqueezeBreakout,
+            entryMode: .nextCandle
+        )
+        let s4Candidate = SignalCandidate(
+            bucket: s4Bucket,
+            displayName: "EUR/USD",
+            tickSource: .sniffer,
+            direction: .call,
+            entryMode: .nextCandle,
+            candleOpenTime: 1_750_000_000,
+            targetExpiryTime: 1_750_000_060,
+            armReferencePrice: 1.1000,
+            entryReferencePrice: 1.1000,
+            payoutDecimal: 0.85,
+            setupQualityScore: 84.0,
+            calibratedWinProb: 0.62,
+            expectedValue: 0.147,
+            toxicScore: 10.0,
+            ouHalfLifeBars: nil,
+            rollingBucketWinRate: 0.65,
+            rollingBucketSampleCount: 50,
+            regime: blockedRegime,
+            rankScore: 0.147,
+            promotionStatus: .realEligible,
+            isShadowOnly: false
+        )
+
+        let winners = guardEngine.filterAndSelectWinners(
+            candidates: [s4Candidate],
+            scanMode: .focus,
+            activeOpenTrades: [],
+            recentLogReturns: [:],
+            signalTimeframe: .m1,
+            minRequiredEV: 0.025
+        )
+        XCTAssertEqual(winners.count, 1, "S4 Squeeze Breakout must be exempt from isPinRiskBlocked inside ExposureCorrelationGuard")
+
+        // Non-S4 strategy with isPinRiskBlocked == true must remain blocked
+        let s1Bucket = StrategyBucketKey(
+            symbol: "EURUSD",
+            marketKind: .live,
+            signalTimeframe: .m1,
+            expiryHorizon: .s60,
+            strategyID: .s1MeanReversion,
+            entryMode: .nextCandle
+        )
+        let s1Candidate = SignalCandidate(
+            bucket: s1Bucket,
+            displayName: "EUR/USD",
+            tickSource: .sniffer,
+            direction: .call,
+            entryMode: .nextCandle,
+            candleOpenTime: 1_750_000_000,
+            targetExpiryTime: 1_750_000_060,
+            armReferencePrice: 1.1000,
+            entryReferencePrice: 1.1000,
+            payoutDecimal: 0.85,
+            setupQualityScore: 84.0,
+            calibratedWinProb: 0.62,
+            expectedValue: 0.147,
+            toxicScore: 10.0,
+            ouHalfLifeBars: nil,
+            rollingBucketWinRate: 0.65,
+            rollingBucketSampleCount: 50,
+            regime: blockedRegime,
+            rankScore: 0.147,
+            promotionStatus: .realEligible,
+            isShadowOnly: false
+        )
+        let s1Winners = guardEngine.filterAndSelectWinners(
+            candidates: [s1Candidate],
+            scanMode: .focus,
+            activeOpenTrades: [],
+            recentLogReturns: [:],
+            signalTimeframe: .m1,
+            minRequiredEV: 0.025
+        )
+        XCTAssertTrue(s1Winners.isEmpty, "Non-S4 strategies must remain blocked when isPinRiskBlocked == true")
+    }
+
+    // MARK: - 11. QuotexFrameParser: instruments/update, data-over-empty-candles, & 2-element [ts, price] bucketing
+
+    func testQuotexFrameParserInstrumentsUpdateAndHistoryFormats() async {
+        let parser = QuotexFrameParser()
+
+        // 1. "instruments/update" must NEVER emit .parseAnomaly
+        let updateEvents = await parser.parseTextFrame(
+            #"42["instruments/update",{"asset":"EURUSD_otc","payout":87}]"#,
+            monotonicArrivalSec: 10.0,
+            socketId: 1
+        )
+        for ev in updateEvents {
+            if case .parseAnomaly(let name, let detail) = ev {
+                XCTFail("instruments/update must not emit .parseAnomaly (got \(name): \(detail))")
+            }
+        }
+
+        // 2. history/load with empty candles: [] and populated data: [[ts, o, c, h, l]] prefers dict["data"]
+        _ = await parser.parseTextFrame(
+            #"451-["history/load",{"_placeholder":true,"num":0}]"#,
+            monotonicArrivalSec: 11.0,
+            socketId: 1
+        )
+        let historyJSONWithData = """
+        {"asset":"EURUSD_otc","period":60,"candles":[],"data":[[1750000020,1.1000,1.1004,1.1006,1.0998],[1750000080,1.1004,1.1008,1.1010,1.1002]]}
+        """
+        let dataEvents = await parser.parseBinaryJSONText(
+            historyJSONWithData,
+            monotonicArrivalSec: 11.1,
+            socketId: 1,
+            serverNowEpochSec: 1_750_000_300
+        )
+        var parsedBarsFromData: [ClosedCandle] = []
+        for ev in dataEvents {
+            if case .historyChunk(let sym, let tf, _, let bars) = ev {
+                XCTAssertEqual(sym, "EURUSD_otc")
+                XCTAssertEqual(tf, .m1)
+                parsedBarsFromData = bars
+            }
+        }
+        XCTAssertEqual(parsedBarsFromData.count, 2, "Parser must prioritize populated dict[\"data\"] over empty candles: []")
+
+        // 3. history/load with 2-element [ts, price] tick tuples buckets into UTC-floored closed candles & drops trailing forming bucket
+        _ = await parser.parseTextFrame(
+            #"451-["history/load",{"_placeholder":true,"num":0}]"#,
+            monotonicArrivalSec: 12.0,
+            socketId: 1
+        )
+        // Base minute boundary: 1_750_000_020 % 60 == 0
+        // Bucket 1 [1750000020..1750000079]: 3 ticks (closed)
+        // Bucket 2 [1750000080..1750000139]: 2 ticks (closed)
+        // Bucket 3 [1750000140..1750000199]: 2 ticks (forming at serverNow = 1750000165 -> MUST BE DROPPED)
+        let tickTuplesJSON = """
+        {"asset":"EURUSD_otc","period":60,"history":[[1750000025,1.1000],[1750000040,1.1005],[1750000055,1.1002],[1750000085,1.1003],[1750000110,1.1009],[1750000145,1.1010],[1750000160,1.1015]]}
+        """
+        let tupleEvents = await parser.parseBinaryJSONText(
+            tickTuplesJSON,
+            monotonicArrivalSec: 12.1,
+            socketId: 1,
+            serverNowEpochSec: 1_750_000_165
+        )
+        var bucketedBars: [ClosedCandle] = []
+        for ev in tupleEvents {
+            if case .historyChunk(_, _, _, let bars) = ev {
+                bucketedBars = bars
+            }
+        }
+        XCTAssertEqual(bucketedBars.count, 2, "2-element [ts, price] tuples must produce 2 closed UTC-floored bars and drop the trailing forming bucket")
+        if bucketedBars.count == 2 {
+            XCTAssertEqual(bucketedBars[0].openTime, 1_750_000_020, accuracy: 1e-6)
+            XCTAssertEqual(bucketedBars[0].open, 1.1000, accuracy: 1e-9)
+            XCTAssertEqual(bucketedBars[0].high, 1.1005, accuracy: 1e-9)
+            XCTAssertEqual(bucketedBars[0].low, 1.1000, accuracy: 1e-9)
+            XCTAssertEqual(bucketedBars[0].close, 1.1002, accuracy: 1e-9)
+            XCTAssertEqual(bucketedBars[1].openTime, 1_750_000_080, accuracy: 1e-6)
+            XCTAssertEqual(bucketedBars[1].open, 1.1003, accuracy: 1e-9)
+            XCTAssertEqual(bucketedBars[1].close, 1.1009, accuracy: 1e-9)
+        }
+    }
 }

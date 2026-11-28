@@ -214,13 +214,15 @@ public actor MultiPairRadarEngine {
         liveScoredInputs: [LiveScoredPairInput],
         allInstruments: [InstrumentInfo],
         minPayoutRatio: Double = BinaryExpiryCalculator.defaultMinPayoutRatio,
-        horizonForPayout: ExpiryHorizon = .s60
+        horizonForPayout: ExpiryHorizon = .s60,
+        fastStartMinBars: Int = 15
     ) -> [PairRadarEntry] {
+        let minBars = max(10, min(20, fastStartMinBars))
         let minPayoutPct = minPayoutRatio * 100.0
         var scoredSymbols: Set<String> = []
         var liveEntries: [PairRadarEntry] = []
 
-        for input in liveScoredInputs where input.barsLoaded >= 30 {
+        for input in liveScoredInputs where input.barsLoaded >= minBars {
             let sym = input.instrument.symbol
             scoredSymbols.insert(sym)
             let payoutPct = horizonForPayout.usesTurboPayout

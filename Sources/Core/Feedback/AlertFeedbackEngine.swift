@@ -22,9 +22,9 @@ public final class AlertFeedbackEngine {
 
     private weak var audioCoordinator: AudioLifecycleCoordinator?
     private var synthesizedAudioEngine: SynthesizedAudioEngine?
-    private nonisolated(unsafe) var hapticEngine: CHHapticEngine?
-    private nonisolated(unsafe) var speechSynthesizer: AVSpeechSynthesizer?
-    private nonisolated(unsafe) var delayedHapticTask: Task<Void, Never>?
+    private var hapticEngine: CHHapticEngine?
+    private var speechSynthesizer: AVSpeechSynthesizer?
+    private var delayedHapticTask: Task<Void, Never>?
     private var didAttemptHapticsInit = false
 
     public init(
@@ -36,14 +36,6 @@ public final class AlertFeedbackEngine {
         self.synthesizedAudioEngine?.audioEnabled = audioEnabled
     }
 
-    deinit {
-        delayedHapticTask?.cancel()
-        hapticEngine?.stop(completionHandler: nil)
-        if speechSynthesizer?.isSpeaking == true {
-            speechSynthesizer?.stopSpeaking(at: .immediate)
-        }
-    }
-
     public func attachAudioPipeline(
         coordinator: AudioLifecycleCoordinator,
         synthEngine: SynthesizedAudioEngine
@@ -53,14 +45,20 @@ public final class AlertFeedbackEngine {
         synthEngine.audioEnabled = audioEnabled
     }
 
-    public func stop() {
+    public func shutdown() {
         delayedHapticTask?.cancel()
         delayedHapticTask = nil
         synthesizedAudioEngine?.stop()
         hapticEngine?.stop(completionHandler: nil)
+        hapticEngine = nil
+        didAttemptHapticsInit = false
         if speechSynthesizer?.isSpeaking == true {
             speechSynthesizer?.stopSpeaking(at: .immediate)
         }
+    }
+
+    public func stop() {
+        shutdown()
     }
 
     public func prepareHapticsIfSupported() {
@@ -203,6 +201,7 @@ public final class AlertFeedbackEngine {
     }
 
     public func previewAudioCue(_ cue: AudioCue) {
+        audioCoordinator?.clearRouteDropMuteForUserPreview()
         if hapticsEnabled {
             switch cue {
             case .scannerLoop:
@@ -369,6 +368,7 @@ public final class AlertFeedbackEngine {
     }
 
     private func speak(_ text: String) {
+        guard voiceReadoutsEnabled else { return }
         guard audioCoordinator?.isSpeakerMutedForRouteDrop != true else { return }
         let synth: AVSpeechSynthesizer
         if let existing = speechSynthesizer {

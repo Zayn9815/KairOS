@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import os
+import Security
 import WebKit
 
 private struct RawTickBatchItem: Sendable {
@@ -18,6 +20,7 @@ private struct RawSnifferEnvelope: Sendable {
     let truncated: Bool
     let monotonicArrivalSec: Double
     let textPayload: String?
+    let utf8BinaryPayload: String?
     let base64Payload: String?
     let lifecycleState: String?
     let lifecycleCode: Int
@@ -31,6 +34,11 @@ private struct RawSnifferEnvelope: Sendable {
     let payloadPreview: String
 }
 
+private struct PipelineHandles: Sendable {
+    var continuation: AsyncStream<RawSnifferEnvelope>.Continuation?
+    var consumerTask: Task<Void, Never>?
+}
+
 /// `@MainActor` owner of the single persistent Quotex `WKWebView`.
 ///
 /// Crash-Proof LiveContainer / iOS 26 Lifecycle:
@@ -38,11 +46,11 @@ private struct RawSnifferEnvelope: Sendable {
 /// - Creates `WKWebView` lazily inside `makeOrReuseWebView()` called strictly from
 ///   `UIViewRepresentable.makeUIView(context:) -> WKWebView`, returning `WKWebView` directly
 ///   with zero wrapper `UIView` reparenting.
-/// - Implements both `WKNavigationDelegate` and `WKUIDelegate`.
-/// - Injects strictly read-only `WebSocketSniffer.js` in `WKContentWorld.page` and
-///   `AssetSwitchHelper.js` in `WKContentWorld.defaultClient` (exposing zero globals in `.page`).
-/// - Serializes all `qxTelemetry` frames through a `.bufferingOldest(1024)` `AsyncStream`
-///   consumed on a single detached worker to preserve `45N-` FIFO ordering.
+/// - Implements both `WKNavigationDelegate` and `WKUIDelegate` (blocking popup hijacks).
+/// - Registers `qxTelemetry` strictly in `WKContentWorld.defaultClient` (never `.page`) and
+///   bridges `.page <-> .defaultClient` over per-session cryptographic random CustomEvent nonces.
+/// - Serializes all `qxTelemetry` frames through an `AsyncStream` behind `OSAllocatedUnfairLock`
+///   consumed on a single detached worker to preserve `45N-` FIFO ordering under Swift 6.0.
 @MainActor
 @Observable
 public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -53,6 +61,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     public private(set) var lastSnifferEventTag: String = "Idle"
     public private(set) var totalFramesCaptured: Int = 0
     public private(set) var jetsamReloadCount: Int = 0
+    public private(set) var isActivePaginationRunning: Bool = false
 
     private let protocolConfigStore: ProtocolConfigStore
     private let frameParser: QuotexFrameParser
@@ -61,8 +70,16 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     @ObservationIgnored private var activeSocketIds: Set<Int> = []
     @ObservationIgnored private var rawFramesCapturedCount: Int = 0
     @ObservationIgnored private var lastFrameCountPublishMono: Double = 0.0
-    @ObservationIgnored private nonisolated(unsafe) var streamContinuation: AsyncStream<RawSnifferEnvelope>.Continuation?
-    @ObservationIgnored private nonisolated(unsafe) var consumerTask: Task<Void, Never>?
+    @ObservationIgnored private let pipelineLock = OSAllocatedUnfairLock<PipelineHandles>(initialState: PipelineHandles())
+    @ObservationIgnored private var telemetryEventName: String = ""
+    @ObservationIgnored private var commandEventName: String = ""
+    @ObservationIgnored private var activePaginationTask: Task<Int, Never>?
+    @ObservationIgnored private var paginationGeneration: UInt64 = 0
+    @ObservationIgnored private var paginationAsset: String = ""
+    @ObservationIgnored private var paginationPeriod: Int = 0
+    @ObservationIgnored private var paginationChunksObserved: Int = 0
+    @ObservationIgnored private var paginationBarsObserved: Int = 0
+    @ObservationIgnored private var paginationOldestObservedTS: TimeInterval?
 
     public init(
         initialURL: URL,
@@ -78,20 +95,25 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     }
 
     deinit {
-        streamContinuation?.finish()
-        consumerTask?.cancel()
+        let handles = pipelineLock.withLock { state -> PipelineHandles in
+            let copy = state
+            state.continuation = nil
+            state.consumerTask = nil
+            return copy
+        }
+        handles.continuation?.finish()
+        handles.consumerTask?.cancel()
     }
 
     private func startSerialConsumerPipeline() {
         let (stream, continuation) = AsyncStream<RawSnifferEnvelope>.makeStream(
-            bufferingPolicy: .bufferingOldest(1024)
+            bufferingPolicy: .bufferingOldest(4096)
         )
-        self.streamContinuation = continuation
 
         let configStore = protocolConfigStore
         let parser = frameParser
 
-        self.consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+        let worker = Task.detached(priority: .userInitiated) { [weak self] in
             for await env in stream {
                 if Task.isCancelled { break }
 
@@ -119,7 +141,13 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
                     }
 
                 case .inboundBinary:
-                    if env.truncated {
+                    if let utf8 = env.utf8BinaryPayload, !utf8.isEmpty {
+                        parsedEvents = await parser.parseBinaryJSONText(
+                            utf8,
+                            monotonicArrivalSec: env.monotonicArrivalSec,
+                            socketId: env.socketId
+                        )
+                    } else if env.truncated {
                         parsedEvents = await parser.consumeTruncatedBinaryFrame(socketId: env.socketId)
                     } else if let base64 = env.base64Payload, !base64.isEmpty {
                         parsedEvents = await parser.parseBinaryBase64(
@@ -181,11 +209,33 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
                 if !parsedEvents.isEmpty {
                     let eventsToDeliver = parsedEvents
                     await MainActor.run { [weak self] in
-                        self?.onPassiveEvents?(eventsToDeliver)
+                        guard let self else { return }
+                        for ev in eventsToDeliver {
+                            if case .historyChunk(let sym, let tf, _, let bars) = ev {
+                                self.recordPaginationChunk(symbol: sym, periodSec: tf.rawValue, bars: bars)
+                            }
+                        }
+                        self.onPassiveEvents?(eventsToDeliver)
                     }
                 }
             }
         }
+
+        pipelineLock.withLock { state in
+            state.continuation = continuation
+            state.consumerTask = worker
+        }
+    }
+
+    private static func generateRandomHexNonce(byteCount: Int = 16) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        if status != errSecSuccess {
+            for i in 0..<byteCount {
+                bytes[i] = UInt8.random(in: 0...255)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Lazily constructs the single persistent `WKWebView` strictly inside `makeUIView`
@@ -195,16 +245,50 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
             return existing
         }
 
+        let tNonce = "qx_t_\(Self.generateRandomHexNonce(byteCount: 16))"
+        let cNonce = "qx_c_\(Self.generateRandomHexNonce(byteCount: 16))"
+        self.telemetryEventName = tNonce
+        self.commandEventName = cNonce
+
         let userContentController = WKUserContentController()
         let weakProxy = WeakScriptMessageProxy(target: self)
-        userContentController.add(weakProxy, contentWorld: .page, name: "qxTelemetry")
+        // Register qxTelemetry strictly in WKContentWorld.defaultClient (NEVER .page)
         userContentController.add(weakProxy, contentWorld: .defaultClient, name: "qxTelemetry")
 
+        // Compact .defaultClient relay script listening on the cryptographic telemetry nonce
+        let relaySource = """
+        (function () {
+          "use strict";
+          const TELEMETRY_EVENT = "\(tNonce)";
+          document.addEventListener(TELEMETRY_EVENT, function (event) {
+            try {
+              if (!event || typeof event.detail !== "string") return;
+              const parsed = JSON.parse(event.detail);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+              const webkit = window.webkit;
+              if (webkit && webkit.messageHandlers && webkit.messageHandlers.qxTelemetry) {
+                webkit.messageHandlers.qxTelemetry.postMessage(parsed);
+              }
+            } catch (_) {}
+          });
+        })();
+        """
+        let relayScript = WKUserScript(
+            source: relaySource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .defaultClient
+        )
+        userContentController.addUserScript(relayScript)
+
         if let scriptURL = Bundle.main.url(forResource: "WebSocketSniffer", withExtension: "js"),
-           let source = try? String(contentsOf: scriptURL, encoding: .utf8)
+           let rawSource = try? String(contentsOf: scriptURL, encoding: .utf8)
         {
+            let substituted = rawSource
+                .replacingOccurrences(of: "__KAIROS_TELEMETRY_EVENT__", with: tNonce)
+                .replacingOccurrences(of: "__KAIROS_CMD_EVENT__", with: cNonce)
             let snifferScript = WKUserScript(
-                source: source,
+                source: substituted,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false,
                 in: .page
@@ -259,6 +343,147 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
 
     public func reload() {
         self.webView?.load(URLRequest(url: lastLoadedURL))
+    }
+
+    // MARK: - Stealth Read-Only Active history/load Pagination
+
+    public func cancelActiveHistoryPagination() {
+        paginationGeneration &+= 1
+        activePaginationTask?.cancel()
+        activePaginationTask = nil
+        isActivePaginationRunning = false
+    }
+
+    private func recordPaginationChunk(symbol: String, periodSec: Int, bars: [ClosedCandle]) {
+        guard isActivePaginationRunning else { return }
+        guard symbol.caseInsensitiveCompare(paginationAsset) == .orderedSame,
+              periodSec == paginationPeriod
+        else { return }
+        paginationChunksObserved += 1
+        paginationBarsObserved += bars.count
+        if let minTS = bars.map(\.openTime).min() {
+            if let existing = paginationOldestObservedTS {
+                paginationOldestObservedTS = min(existing, minTS)
+            } else {
+                paginationOldestObservedTS = minTS
+            }
+        }
+    }
+
+    /// Dispatches paced, strictly read-only `history/load` requests via the cryptographic
+    /// `.defaultClient -> .page` CustomEvent bridge. Enforces a single in-flight pagination
+    /// per pair (cancelling any prior pair on switch).
+    @discardableResult
+    public func requestActiveHistoryPagination(
+        asset: String,
+        period: Int,
+        targetBars: Int = 200,
+        initialAnchorTime: TimeInterval? = nil
+    ) async -> Int {
+        cancelActiveHistoryPagination()
+
+        guard let webView, !asset.isEmpty, period > 0, !commandEventName.isEmpty else {
+            return 0
+        }
+
+        paginationGeneration &+= 1
+        let myGen = paginationGeneration
+        paginationAsset = asset
+        paginationPeriod = period
+        paginationChunksObserved = 0
+        paginationBarsObserved = 0
+        paginationOldestObservedTS = initialAnchorTime
+        isActivePaginationRunning = true
+
+        let cmdEvent = commandEventName
+        let desiredBars = max(15, targetBars)
+        let task = Task { @MainActor [weak self, weak webView] () -> Int in
+            guard let self, let webView else { return 0 }
+            defer {
+                if self.paginationGeneration == myGen {
+                    self.isActivePaginationRunning = false
+                    self.activePaginationTask = nil
+                }
+            }
+
+            let stepSec: Int64 = 2940
+            let offsetSec = 3600
+            let estimatedSpan = Double(desiredBars) * Double(period)
+            let maxPages = max(2, min(12, Int(ceil(estimatedSpan / Double(stepSec))) + 2))
+
+            var anchorTime = Int64((initialAnchorTime ?? Date().timeIntervalSince1970).rounded())
+            var consecutiveEmptyPages = 0
+
+            for page in 0..<maxPages {
+                if Task.isCancelled || self.paginationGeneration != myGen { break }
+                if self.paginationBarsObserved >= desiredBars { break }
+
+                let chunksBefore = self.paginationChunksObserved
+                let oldestBefore = self.paginationOldestObservedTS
+                let indexVal = Int64(Date().timeIntervalSince1970 * 100.0)
+
+                let cmdDict: [String: Any] = [
+                    "event": "history/load",
+                    "payload": [
+                        "asset": asset,
+                        "index": indexVal,
+                        "time": anchorTime,
+                        "offset": offsetSec,
+                        "period": period,
+                    ],
+                ]
+
+                guard let jsonData = try? JSONSerialization.data(withJSONObject: cmdDict),
+                      let jsonString = String(data: jsonData, encoding: .utf8),
+                      let escapedDetailData = try? JSONSerialization.data(withJSONObject: [jsonString]),
+                      let escapedDetailArr = String(data: escapedDetailData, encoding: .utf8)
+                else {
+                    break
+                }
+
+                // Safely unwrap single-element JSON array to a valid JS string literal
+                let jsDetailExpr = "(\(escapedDetailArr))[0]"
+                let js = "document.dispatchEvent(new CustomEvent(\"\(cmdEvent)\", { detail: \(jsDetailExpr) }));"
+
+                _ = try? await webView.evaluateJavaScript(js, in: nil, in: .defaultClient)
+
+                // Pacing: 400–460 ms between requests (within 350–500 ms target)
+                let paceMs: UInt64 = page == 0 ? 450 : 400
+                try? await Task.sleep(for: .milliseconds(paceMs))
+
+                if Task.isCancelled || self.paginationGeneration != myGen { break }
+
+                let gotNewChunk = self.paginationChunksObserved > chunksBefore
+                let newOldest = self.paginationOldestObservedTS
+                let advancedOlder: Bool
+                if let newOldest {
+                    if let oldestBefore {
+                        advancedOlder = newOldest < oldestBefore - 1.0
+                    } else {
+                        advancedOlder = true
+                    }
+                } else {
+                    advancedOlder = false
+                }
+
+                if gotNewChunk && advancedOlder, let newOldest {
+                    consecutiveEmptyPages = 0
+                    let candidateAnchor = Int64(newOldest.rounded())
+                    anchorTime = min(candidateAnchor, max(1, anchorTime - stepSec))
+                } else {
+                    consecutiveEmptyPages += 1
+                    anchorTime = max(1, anchorTime - Int64(offsetSec))
+                    if consecutiveEmptyPages >= 3 {
+                        break
+                    }
+                }
+            }
+
+            return self.paginationBarsObserved
+        }
+
+        self.activePaginationTask = task
+        return await task.value
     }
 
     /// Manually switches the displayed Quotex chart symbol on explicit user tap in Watchlist mode.
@@ -359,10 +584,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     }
 
     public func teardown() {
-        webView?.configuration.userContentController.removeScriptMessageHandler(
-            forName: "qxTelemetry",
-            contentWorld: .page
-        )
+        cancelActiveHistoryPagination()
         webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: "qxTelemetry",
             contentWorld: .defaultClient
@@ -371,10 +593,14 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         webView?.uiDelegate = nil
         onPassiveEvents = nil
         activeSocketIds.removeAll()
-        streamContinuation?.finish()
-        streamContinuation = nil
-        consumerTask?.cancel()
-        consumerTask = nil
+        let handles = pipelineLock.withLock { state -> PipelineHandles in
+            let copy = state
+            state.continuation = nil
+            state.consumerTask = nil
+            return copy
+        }
+        handles.continuation?.finish()
+        handles.consumerTask?.cancel()
     }
 
     // MARK: - Telemetry Ingestion
@@ -387,12 +613,12 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         let payloadDict: [String: Any] = isV2 ? ((dict["payload"] as? [String: Any]) ?? [:]) : dict
         let kindRaw = dict["kind"] as? String ?? "unknown"
         let kind = Self.mapFrameKind(kindRaw)
-        let socketId = (dict["socketId"] as? Int) ?? (payloadDict["socketId"] as? Int) ?? 0
+        let socketId = Self.asInt(dict["socketId"]) ?? Self.asInt(payloadDict["socketId"]) ?? 0
         let url = (payloadDict["url"] as? String) ?? (dict["url"] as? String) ?? ""
-        let byteLength = (payloadDict["byteLength"] as? Int) ?? (dict["byteLength"] as? Int) ?? 0
+        let byteLength = Self.asInt(payloadDict["byteLength"]) ?? Self.asInt(dict["byteLength"]) ?? 0
         let truncated = (payloadDict["truncated"] as? Bool) ?? (dict["truncated"] as? Bool) ?? false
         let lifecycleState = (payloadDict["state"] as? String) ?? (dict["state"] as? String)
-        let lifecycleCode = (payloadDict["code"] as? Int) ?? (dict["code"] as? Int) ?? 0
+        let lifecycleCode = Self.asInt(payloadDict["code"]) ?? Self.asInt(dict["code"]) ?? 0
         let eventTag = (payloadDict["eventTag"] as? String)
             ?? (dict["eventTag"] as? String)
             ?? lifecycleState
@@ -401,6 +627,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         let textPayload: String? = isV2
             ? (payloadDict["text"] as? String)
             : (dict["payload"] as? String)
+        let utf8BinaryPayload = (payloadDict["utf8Text"] as? String) ?? (dict["utf8Text"] as? String)
         let base64Payload = (payloadDict["base64"] as? String) ?? (dict["base64"] as? String)
 
         // Extract tick_batch synchronously into Sendable structs
@@ -438,10 +665,13 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
                 payoutPct: Self.asDouble(snapDict["payoutPct"]),
                 expiryMode: mode,
                 expiryText: snapDict["expiryText"] as? String,
-                durationSec: snapDict["durationSec"] as? Int,
+                durationSec: Self.asInt(snapDict["durationSec"]),
                 isDemo: snapDict["isDemo"] as? Bool,
                 balanceText: snapDict["balanceText"] as? String,
-                crowdCallRatio: Self.asDouble(snapDict["crowdCallRatio"])
+                crowdCallRatio: Self.asDouble(snapDict["crowdCallRatio"]),
+                chartTimeframeSec: Self.asInt(snapDict["chartTimeframeSec"]),
+                domLivePrice: Self.asDouble(snapDict["domLivePrice"]),
+                candleCountdownSec: Self.asInt(snapDict["candleCountdownSec"])
             )
         }
 
@@ -453,6 +683,8 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         let payloadPreview: String
         if let textPayload {
             payloadPreview = String(textPayload.prefix(512))
+        } else if let utf8BinaryPayload, !utf8BinaryPayload.isEmpty {
+            payloadPreview = "[binary utf8] \(utf8BinaryPayload.prefix(384))"
         } else if let base64Payload, !base64Payload.isEmpty {
             payloadPreview = "[binary base64] \(base64Payload.prefix(256))"
         } else if kind == .tickBatch {
@@ -498,6 +730,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
             truncated: truncated,
             monotonicArrivalSec: monotonicArrival,
             textPayload: textPayload,
+            utf8BinaryPayload: utf8BinaryPayload,
             base64Payload: base64Payload,
             lifecycleState: lifecycleState,
             lifecycleCode: lifecycleCode,
@@ -510,7 +743,16 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
             scrollbackDetail: scrollbackDetail,
             payloadPreview: payloadPreview
         )
-        streamContinuation?.yield(envelope)
+
+        let continuation = pipelineLock.withLock { $0.continuation }
+        if let result = continuation?.yield(envelope), case .dropped = result {
+            // Protect 45N- FIFO alignment if backpressure ever drops a binary/text frame
+            if kind == .inboundText || kind == .inboundBinary {
+                let parser = frameParser
+                let sid = socketId
+                Task { await parser.resetQueue(for: sid) }
+            }
+        }
     }
 
     private static func mapFrameKind(_ raw: String) -> CapturedFrameKind {
@@ -539,10 +781,28 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
     }
 
     private static func asDouble(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
+        if let d = value as? Double { return d.isFinite ? d : nil }
         if let i = value as? Int { return Double(i) }
-        if let n = value as? NSNumber { return n.doubleValue }
-        if let s = value as? String { return Double(s) }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String, let d = Double(s), d.isFinite { return d }
+        return nil
+    }
+
+    private static func asInt(_ value: Any?) -> Int? {
+        if let i = value as? Int { return i }
+        if let d = value as? Double {
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return Int(d)
+        }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return Int(d)
+        }
+        if let s = value as? String { return Int(s) }
         return nil
     }
 
@@ -575,6 +835,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         jetsamReloadCount += 1
+        cancelActiveHistoryPagination()
         activeSocketIds.removeAll()
         isConnected = false
         let parser = frameParser
@@ -583,7 +844,7 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         webView.load(URLRequest(url: lastLoadedURL))
     }
 
-    // MARK: - WKUIDelegate (Prevents popup navigation crashes inside Quotex)
+    // MARK: - WKUIDelegate (Blocks targetFrame == nil popups from hijacking main trading WKWebView)
 
     public func webView(
         _ webView: WKWebView,
@@ -591,8 +852,10 @@ public final class QuotexBridgeController: NSObject, WKNavigationDelegate, WKUID
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+        if navigationAction.targetFrame == nil {
+            let blockedURL = navigationAction.request.url?.absoluteString ?? "(unknown)"
+            CrashAndErrorLogger.shared.log(.info, category: "WebView", "Blocked popup navigation hijack: \(blockedURL)")
+            return nil
         }
         return nil
     }

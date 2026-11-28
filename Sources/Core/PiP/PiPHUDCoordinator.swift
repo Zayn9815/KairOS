@@ -85,7 +85,6 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             return false
         }
         if !isPipelineCreated {
-            isPipelineCreated = true
             isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
             guard isPiPSupported else {
                 CrashAndErrorLogger.shared.log(.warning, category: "PiP", "AVPictureInPictureController.isPictureInPictureSupported() == false")
@@ -101,6 +100,17 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
             setupPixelBufferPool()
             setupPiPControllerIfSupported(layer: layer)
 
+            guard self.displayLayer != nil, self.pixelBufferPool != nil, self.pipController != nil else {
+                layer.removeFromSuperlayer()
+                self.displayLayer = nil
+                self.pixelBufferPool = nil
+                self.contentSource = nil
+                self.pipController = nil
+                CrashAndErrorLogger.shared.log(.warning, category: "PiP", "PiP pipeline creation incomplete; will retry on next request")
+                return false
+            }
+
+            isPipelineCreated = true
             let initialModel = currentModel ?? Self.defaultStandbyModel()
             enqueueFrame(for: initialModel)
             CrashAndErrorLogger.shared.log(.info, category: "PiP", "PiP pipeline initialized cleanly on live UIWindow")
@@ -222,8 +232,8 @@ public final class PiPHUDCoordinator: NSObject, PiPHUDCoordinating {
         controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = false
 
-        self.possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
-            let possible = ctrl.isPictureInPicturePossible
+        self.possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, change in
+            let possible = change.newValue ?? false
             Task { @MainActor [weak self] in
                 self?.isPiPPossible = possible
             }

@@ -107,10 +107,25 @@ public actor LiveMarketBuffer {
         timeframe.rawValue <= 60 ? 500 : 300
     }
 
+    private struct BufferKey: Hashable, Sendable {
+        let symbol: String
+        let timeframe: Timeframe
+
+        init(_ key: InstrumentKey) {
+            self.symbol = key.symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.timeframe = key.timeframe
+        }
+
+        init(symbol: String, timeframe: Timeframe) {
+            self.symbol = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.timeframe = timeframe
+        }
+    }
+
     private var activeSymbol: String = ""
     private var sessionEpoch: UInt64 = 0
-    private var candlesByKey: [InstrumentKey: RingBuffer<ClosedCandle>] = [:]
-    private var formingByKey: [InstrumentKey: FormingCandle] = [:]
+    private var candlesByKey: [BufferKey: RingBuffer<ClosedCandle>] = [:]
+    private var formingByKey: [BufferKey: FormingCandle] = [:]
     private var ticksBySymbol: [String: RingBuffer<RawTick>] = [:]
 
     public init() {}
@@ -119,8 +134,8 @@ public actor LiveMarketBuffer {
     public func switchContext(to symbol: String, epoch: UInt64) {
         if epoch >= sessionEpoch {
             sessionEpoch = epoch
+            activeSymbol = symbol
         }
-        activeSymbol = symbol
     }
 
     public func currentContext() -> (symbol: String, epoch: UInt64) {
@@ -136,14 +151,18 @@ public actor LiveMarketBuffer {
         if let epoch, epoch != sessionEpoch { return }
         guard !bars.isEmpty else { return }
 
+        let bKey = BufferKey(key)
         var byOpenTime: [Int64: ClosedCandle] = [:]
-        if let existing = candlesByKey[key] {
+        if let existing = candlesByKey[bKey] {
             for bar in existing.elements() {
-                byOpenTime[Int64(bar.openTime.rounded())] = bar
+                if bar.openTime.isFinite {
+                    byOpenTime[Int64(bar.openTime.rounded())] = bar
+                }
             }
         }
         for bar in bars {
-            guard bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+            guard bar.openTime.isFinite,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
                   bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0
             else { continue }
             let tsKey = Int64(bar.openTime.rounded())
@@ -165,7 +184,7 @@ public actor LiveMarketBuffer {
         for bar in sorted.suffix(cap) {
             ring.append(bar)
         }
-        candlesByKey[key] = ring
+        candlesByKey[bKey] = ring
     }
 
     /// Ingests one `RawTick`, updates the 180s tick ring, advances forming candles for `timeframes`,
@@ -185,54 +204,55 @@ public actor LiveMarketBuffer {
         else { return [] }
 
         // 1. Update 180s monotonic tick ring buffer (cap 3600)
-        var tickRing = ticksBySymbol[tick.symbol] ?? RingBuffer<RawTick>(capacity: Self.tickRingCapacity)
+        let normSym = tick.symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+        var tickRing = ticksBySymbol[normSym] ?? RingBuffer<RawTick>(capacity: Self.tickRingCapacity)
         tickRing.append(tick)
         let cutoffMono = tick.monotonicArrivalSec - Self.tickRetentionMonotonicSec
         tickRing.removeFirstWhile { $0.monotonicArrivalSec < cutoffMono }
-        ticksBySymbol[tick.symbol] = tickRing
+        ticksBySymbol[normSym] = tickRing
 
         // 2. Advance forming candles across requested timeframes
         var finalizedBars: [ClosedCandle] = []
         for tf in timeframes {
-            let key = InstrumentKey(symbol: tick.symbol, timeframe: tf, marketKind: marketKind)
+            let bKey = BufferKey(symbol: normSym, timeframe: tf)
             let transition = CandleAggregator.applyTick(
                 tick,
                 timeframe: tf,
-                current: formingByKey[key],
+                current: formingByKey[bKey],
                 liveTurboPayoutPct: liveTurboPayoutPct,
                 liveStandardPayoutPct: liveStandardPayoutPct
             )
             if let updated = transition.updatedForming {
-                formingByKey[key] = updated
+                formingByKey[bKey] = updated
             }
             if let closed = transition.finalized {
                 finalizedBars.append(closed)
-                var ring = candlesByKey[key] ?? RingBuffer<ClosedCandle>(capacity: Self.candleCapacity(for: tf))
+                var ring = candlesByKey[bKey] ?? RingBuffer<ClosedCandle>(capacity: Self.candleCapacity(for: tf))
                 if let last = ring.last, Int64(last.openTime.rounded()) == Int64(closed.openTime.rounded()) {
                     ring.replaceLast(closed)
                 } else {
                     ring.append(closed)
                 }
-                candlesByKey[key] = ring
+                candlesByKey[bKey] = ring
             }
         }
         return finalizedBars
     }
 
     public func closedCandles(for key: InstrumentKey) -> [ClosedCandle] {
-        candlesByKey[key]?.elements() ?? []
+        candlesByKey[BufferKey(key)]?.elements() ?? []
     }
 
     public func formingCandle(for key: InstrumentKey) -> FormingCandle? {
-        formingByKey[key]
+        formingByKey[BufferKey(key)]
     }
 
     public func candleCount(for key: InstrumentKey) -> Int {
-        candlesByKey[key]?.count ?? 0
+        candlesByKey[BufferKey(key)]?.count ?? 0
     }
 
     public func oldestCandleTimestamp(for key: InstrumentKey) -> TimeInterval? {
-        candlesByKey[key]?.first?.openTime
+        candlesByKey[BufferKey(key)]?.first?.openTime
     }
 
     public func recentTicks(
@@ -240,7 +260,8 @@ public actor LiveMarketBuffer {
         withinMonotonicSec windowSec: Double = LiveMarketBuffer.tickRetentionMonotonicSec,
         nowMonotonicSec: Double? = nil
     ) -> [RawTick] {
-        guard let ring = ticksBySymbol[symbol], !ring.isEmpty else { return [] }
+        let normSym = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let ring = ticksBySymbol[normSym], !ring.isEmpty else { return [] }
         let all = ring.elements()
         let refMono = nowMonotonicSec ?? (all.last?.monotonicArrivalSec ?? ServerClockSync.monotonicNowSeconds())
         let cutoff = refMono - max(0.0, windowSec)
@@ -248,15 +269,17 @@ public actor LiveMarketBuffer {
     }
 
     public func latestTick(for symbol: String) -> RawTick? {
-        ticksBySymbol[symbol]?.last
+        let normSym = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ticksBySymbol[normSym]?.last
     }
 
     public func pruneSymbol(_ symbol: String) {
-        ticksBySymbol.removeValue(forKey: symbol)
-        for key in candlesByKey.keys where key.symbol == symbol {
+        let normSym = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+        ticksBySymbol.removeValue(forKey: normSym)
+        for key in candlesByKey.keys where key.symbol == normSym {
             candlesByKey.removeValue(forKey: key)
         }
-        for key in formingByKey.keys where key.symbol == symbol {
+        for key in formingByKey.keys where key.symbol == normSym {
             formingByKey.removeValue(forKey: key)
         }
     }

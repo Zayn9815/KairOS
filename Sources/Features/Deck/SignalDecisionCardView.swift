@@ -1,7 +1,15 @@
 import SwiftUI
 
-/// Compact KairOS v2 Signal Decision Card (`~118pt` locked signal / `~84pt` veto & scan states,
-/// swipeable to a `38pt` mini ticker) mounted strictly as an individual pill inside `FloatingHUDOverlayView`.
+/// Friendly, 2-second-glanceable KairOS v2.1 Signal Decision Card mounted strictly as an individual
+/// pill inside `FloatingHUDOverlayView`.
+///
+/// Design Guarantees:
+/// - Plain-English verdicts (`BUY ▲ (CALL)`, `SELL ▼ (PUT)`, `WAIT — NO SETUP`, `PAUSED — SAFETY GUARD`).
+/// - Plain-English Safe-Margin guidance (`Good Entry Zone`, `Wait for Small Pullback`, `Too Late — Skip`, etc.).
+/// - Friendly warmup tier badge + inline 1-tap `Load History` when `< 200` bars.
+/// - Real expiry countdown anchored to `LockedSignal.targetExpiryEpochSec` (or active TF close).
+/// - Per-TF HTF bias strip (`5m`, `10m`, `30m`) rendering `—` whenever that TF has `< 12` bars.
+/// - Explicit `44x44pt` Collapse/Expand button (no card-wide `DragGesture` blocking taps or chart scroll).
 @MainActor
 public struct SignalDecisionCardView: View {
     @Bindable public var orchestrator: SignalOrchestrator
@@ -45,6 +53,7 @@ public struct SignalDecisionCardView: View {
     }
 
     private var isScanningAnimationActive: Bool {
+        if orchestrator.isLoadingHistory { return true }
         switch orchestrator.armingState {
         case .scanning, .scanningPhase, .autoScrolling, .loadingHistory:
             return true
@@ -76,7 +85,7 @@ public struct SignalDecisionCardView: View {
             return sig.direction == .call ? palette.bullish.color : palette.bearish.color
         }
         switch orchestrator.armingState {
-        case .blocked:
+        case .blocked, .disciplineTelemetryOnly:
             return palette.bearish.color
         case .manualScrollRequired:
             return palette.warning.color
@@ -93,21 +102,36 @@ public struct SignalDecisionCardView: View {
         return false
     }
 
-    public var body: some View {
-        let dragGesture = DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .onEnded { value in
-                let dy = value.translation.height
-                if dy < -18 && !isMiniTicker {
-                    withAnimation(KairOSMotion.scrollBackMorph(reduceMotion: reduceMotion)) {
-                        isMiniTicker = true
-                    }
-                } else if dy > 18 && isMiniTicker {
-                    withAnimation(KairOSMotion.scrollBackMorph(reduceMotion: reduceMotion)) {
-                        isMiniTicker = false
-                    }
-                }
-            }
+    private var isNoSignalState: Bool {
+        if case .noSignalFound = orchestrator.armingState { return true }
+        return false
+    }
 
+    private var warmupBadgeText: String {
+        if orchestrator.isLoadingHistory {
+            return "Loading History..."
+        }
+        let count = orchestrator.activeBarCount
+        if count >= 200 {
+            return "Full Analysis • 200+"
+        }
+        if count >= 65 {
+            return "Full Analysis • \(count)"
+        }
+        if count >= orchestrator.fastStartMinBars {
+            return "Quick Scan • \(count) bars"
+        }
+        return "Warming Up • \(count)/\(orchestrator.fastStartMinBars)"
+    }
+
+    private var warmupBadgeColor: Color {
+        if orchestrator.isLoadingHistory { return palette.warning.color }
+        if orchestrator.activeBarCount >= 65 { return palette.bullish.color }
+        if orchestrator.activeBarCount >= orchestrator.fastStartMinBars { return palette.accent.color }
+        return palette.warning.color
+    }
+
+    public var body: some View {
         AdaptiveHudContainer(thermalState: thermalPolicy.state, spacing: 6) {
             Group {
                 if isMiniTicker {
@@ -120,7 +144,7 @@ public struct SignalDecisionCardView: View {
             }
             .background {
                 RoundedRectangle(cornerRadius: isMiniTicker ? 19 : 18, style: .continuous)
-                    .fill(palette.webViewScrim.color)
+                    .fill(palette.usesBlur ? palette.webViewScrim.color : Color(red: 10.0 / 255.0, green: 10.0 / 255.0, blue: 10.0 / 255.0))
             }
             .overlay {
                 if isScanningAnimationActive && !isMiniTicker {
@@ -155,16 +179,10 @@ public struct SignalDecisionCardView: View {
                 cornerRadius: isMiniTicker ? 19 : 18,
                 lockToken: lockToken
             )
-            .gesture(dragGesture)
         }
     }
 
-    private var isNoSignalState: Bool {
-        if case .noSignalFound = orchestrator.armingState { return true }
-        return false
-    }
-
-    // MARK: - 38pt Mini Ticker
+    // MARK: - 44pt Mini Ticker (Explicit Expand Button)
 
     private var miniTickerBody: some View {
         HStack(spacing: 8) {
@@ -175,7 +193,7 @@ public struct SignalDecisionCardView: View {
             } label: {
                 HStack(spacing: 8) {
                     if let sig = activeLocked {
-                        Text(sig.direction == .call ? "CALL ▲" : "PUT ▼")
+                        Text(sig.direction == .call ? "BUY ▲" : "SELL ▼")
                             .font(.system(size: 11, weight: .black, design: .rounded))
                             .foregroundStyle(palette.onAccentText.color)
                             .padding(.horizontal, 8)
@@ -188,7 +206,7 @@ public struct SignalDecisionCardView: View {
                             .foregroundStyle(palette.textPrimary.color)
                             .lineLimit(1)
 
-                        Text(sig.safeMargin.badgeLabel)
+                        Text(plainEnglishSafeMarginLabel(sig.safeMargin))
                             .font(.system(size: 10, weight: .bold, design: .rounded))
                             .foregroundStyle(safeMarginColor(sig.safeMargin))
                             .lineLimit(1)
@@ -204,131 +222,127 @@ public struct SignalDecisionCardView: View {
 
                     Spacer(minLength: 4)
 
-                    Text(String(format: "%02ds", orchestrator.candleCountdownSeconds))
+                    Text(orchestrator.formattedExpiryCountdown(for: activeLocked))
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(palette.textSecondary.color)
 
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(palette.textSecondary.color)
+                        .frame(width: 28, height: 44)
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 38)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Expand Signal Card")
         }
     }
 
-    // MARK: - 118pt Locked Signal Decision Card
+    // MARK: - Locked Signal Decision Card
 
     private func lockedSignalBody(_ sig: LockedSignal) -> some View {
         let isCall = sig.direction == .call
         let dirColor = isCall ? palette.bullish.color : palette.bearish.color
         let marginColor = safeMarginColor(sig.safeMargin)
-        let countdownText = formattedCountdown(for: sig)
+        let countdownText = orchestrator.formattedExpiryCountdown(for: sig)
 
         return VStack(spacing: 7) {
-            // Row 1: Direction Hero + Tiered Confluence Ring + Expiry Target Pill + Reset
-            HStack(spacing: 9) {
+            // Row 1: Plain-English Hero Verdict + Confluence Ring + Countdown + Explicit Collapse & Reset
+            HStack(spacing: 6) {
                 Button(action: onTapBreakdown) {
-                    HStack(spacing: 9) {
-                        // Directional Lock Badge
-                        VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 4) {
-                                Image(systemName: isCall ? "arrowtriangle.up.fill" : "arrowtriangle.down.fill")
-                                    .font(.system(size: 12, weight: .black))
-                                Text(isCall ? "CALL" : "PUT")
-                                    .font(.system(size: 16, weight: .black, design: .rounded))
+                                Text(isCall ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)")
+                                    .font(.system(size: 13.5, weight: .black, design: .rounded))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(palette.onAccentText.color)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(dirColor))
 
-                            Text(sig.isDemoWarmupUncalibrated
-                                 ? "WARMUP N=\(sig.sampleCount)/30"
-                                 : String(format: "Est. Win %.0f%% · EV %+.1f%%", sig.estimatedWinRate * 100.0, sig.expectedValue * 100.0))
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(sig.isDemoWarmupUncalibrated ? palette.warning.color : palette.textSecondary.color)
-                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                Text(warmupBadgeText)
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(warmupBadgeColor)
+                                    .lineLimit(1)
+                                Text("• \(Int((sig.payoutDecimal * 100.0).rounded()))%")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.textSecondary.color)
+                            }
                         }
 
-                        // Tiered Confluence % Ring
                         confluenceRing(pct: sig.confluencePct, tier: sig.tier, color: dirColor)
 
-                        // Expiry Target Pill + Countdown
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                Text(expiryTargetPillText(for: sig))
-                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                                    .foregroundStyle(palette.textPrimary.color)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(palette.flatThermalSurface.color))
-                                    .overlay(Capsule().stroke(palette.border.color, lineWidth: 0.7))
-
-                                Text(countdownText)
-                                    .font(.system(size: 12, weight: .black, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.textPrimary.color)
-                            }
-
-                            Text("\(sig.tier.displayLabel) • \(sig.effectiveConfirmations)F • \(Int((sig.payoutDecimal * 100.0).rounded()))%")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            Text(countdownText)
+                                .font(.system(size: 13.5, weight: .black, design: .monospaced))
                                 .monospacedDigit()
+                                .foregroundStyle(palette.textPrimary.color)
+                            Text(expiryTargetPillText(for: sig))
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(palette.textSecondary.color)
                                 .lineLimit(1)
                         }
 
-                        Spacer(minLength: 2)
+                        Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Open Signal Details")
 
-                // Explicit Reset Target (>= 44x44pt hit area)
-                Button(action: onResetSignal) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 18, weight: .semibold))
+                // Explicit 44x44pt Collapse Button
+                Button {
+                    withAnimation(KairOSMotion.scrollBackMorph(reduceMotion: reduceMotion)) {
+                        isMiniTicker = true
+                    }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(palette.textSecondary.color)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Reset Locked Signal")
+                .accessibilityLabel("Collapse Signal Card")
+
+                // Explicit 44x44pt Reset Button
+                Button(action: onResetSignal) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.textSecondary.color)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Locked Signal")
             }
 
-            // Row 2: Live Safe-Margin Entry Bar
-            HStack(spacing: 8) {
+            // Row 2: Plain-English Safe-Margin Entry Bar + Accurate Per-TF HTF Bias Strip
+            HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(marginColor)
                         .frame(width: 7, height: 7)
-                    Text(sig.safeMargin.badgeLabel)
+                    Text(plainEnglishSafeMarginLabel(sig.safeMargin))
                         .font(.system(size: 10.5, weight: .bold, design: .rounded))
                         .foregroundStyle(marginColor)
                         .lineLimit(1)
                 }
 
-                if case .marginal(let targetPrice) = sig.safeMargin {
-                    Text(String(format: "Target %.5f", targetPrice))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.textSecondary.color)
-                } else {
-                    Text(String(format: "Ref %.5f", sig.referencePrice))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.textSecondary.color)
-                }
-
                 Spacer(minLength: 4)
 
-                // 5m / 10m / 30m HTF Manipulation Strip
-                htfManipulationStrip(direction: sig.direction, regime: sig.regime)
+                if orchestrator.activeBarCount < 200 {
+                    inlineLoadHistoryButton
+                } else {
+                    accurateHTFBiasStrip
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -337,22 +351,21 @@ public struct SignalDecisionCardView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(minHeight: 112, maxHeight: 124)
     }
 
-    // MARK: - 84pt Compact Veto / Scan / Scroll-Back Card
+    // MARK: - Compact Wait / Safety Guard / Loading Card
 
     private var compactStatusOrVetoBody: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: onTapBreakdown) {
                     HStack(spacing: 8) {
                         statusLeadingBadge
 
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Text(compactHeadlineText)
-                                    .font(.system(size: 12.5, weight: .black, design: .rounded))
+                                    .font(.system(size: 12, weight: .black, design: .rounded))
                                     .foregroundStyle(primaryTint)
                                     .lineLimit(1)
 
@@ -370,50 +383,47 @@ public struct SignalDecisionCardView: View {
                                 .lineLimit(1)
                         }
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 2)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Open Signal Details")
 
-                if case .manualScrollRequired = orchestrator.armingState {
-                    Button(action: onTriggerAutoScroll) {
-                        Text("Auto-Load")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(palette.onAccentText.color)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
-                            .background(Capsule().fill(palette.warning.color))
+                // Explicit 44x44pt Collapse Button
+                Button {
+                    withAnimation(KairOSMotion.scrollBackMorph(reduceMotion: reduceMotion)) {
+                        isMiniTicker = true
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        withAnimation(KairOSMotion.scrollBackMorph(reduceMotion: reduceMotion)) {
-                            isMiniTicker = true
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(palette.textSecondary.color)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Collapse Signal Card")
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(palette.textSecondary.color)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Collapse Signal Card")
             }
 
             HStack(spacing: 6) {
-                if case .scanningPhase(let phase) = orchestrator.armingState {
-                    ScannerPhasePillStrip(activePhase: phase, palette: palette)
+                Text(warmupBadgeText)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(warmupBadgeColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(warmupBadgeColor.opacity(0.14)))
+                    .lineLimit(1)
+
+                if orchestrator.activeBarCount < 200 {
+                    inlineLoadHistoryButton
                 } else {
-                    htfManipulationStrip(
-                        direction: orchestrator.lastConfluenceEvaluation?.direction,
-                        regime: activeDiagnostics?.regime?.regime
-                    )
+                    accurateHTFBiasStrip
                 }
+
                 Spacer(minLength: 4)
-                Text(String(format: "%02ds", orchestrator.candleCountdownSeconds))
+
+                Text(orchestrator.formattedExpiryCountdown(for: nil))
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(palette.textSecondary.color)
@@ -421,10 +431,28 @@ public struct SignalDecisionCardView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(minHeight: 80, maxHeight: 90)
     }
 
-    // MARK: - Subcomponents & Formatting
+    // MARK: - Subcomponents & Plain-English Formatting
+
+    private var inlineLoadHistoryButton: some View {
+        Button {
+            if orchestrator.isLoadingHistory {
+                orchestrator.stopHistoryLoad()
+            } else {
+                onTriggerAutoScroll()
+            }
+        } label: {
+            Text(orchestrator.isLoadingHistory ? "Stop" : "Load History")
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .foregroundStyle(palette.onAccentText.color)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(orchestrator.isLoadingHistory ? palette.warning.color : palette.accent.color))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(orchestrator.isLoadingHistory ? "Stop History Load" : "Load Chart History")
+    }
 
     @ViewBuilder
     private var statusLeadingBadge: some View {
@@ -433,14 +461,14 @@ public struct SignalDecisionCardView: View {
             ManualScrollChevronPulse(thermalPolicy: thermalPolicy, color: palette.warning.color)
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(palette.warning.color.opacity(0.18)))
-        case .blocked:
-            Image(systemName: "hand.raised.fill")
+        case .blocked, .disciplineTelemetryOnly:
+            Image(systemName: "shield.lefthalf.filled")
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(palette.bearish.color)
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(palette.bearish.color.opacity(0.18)))
         case .noSignalFound:
-            Image(systemName: "minus.circle.fill")
+            Image(systemName: "pause.circle.fill")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(palette.neutral.color)
                 .frame(width: 30, height: 30)
@@ -465,7 +493,7 @@ public struct SignalDecisionCardView: View {
                 .rotationEffect(.degrees(-90))
             VStack(spacing: -1) {
                 Text("\(clamped)")
-                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                    .font(.system(size: 11, weight: .black, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(palette.textPrimary.color)
                 Text("%")
@@ -473,54 +501,63 @@ public struct SignalDecisionCardView: View {
                     .foregroundStyle(palette.textSecondary.color)
             }
         }
-        .frame(width: 40, height: 40)
-        .accessibilityLabel("\(tier.displayLabel) \(clamped) percent confluence")
+        .frame(width: 38, height: 38)
+        .accessibilityLabel("\(tier.displayLabel) \(clamped) percent confidence")
     }
 
-    private func htfManipulationStrip(direction: TradeDirection?, regime: MarketRegime?) -> some View {
-        let isTrapRisk = activeDiagnostics?.crowdTrapReading?.isRoundNumberPinRisk == true
-            || (activeDiagnostics?.toxicReading?.score ?? 0) >= 65
-        let biasColor: Color = {
-            if isTrapRisk { return palette.warning.color }
-            guard let direction else { return palette.neutral.color }
-            return direction == .call ? palette.bullish.color : palette.bearish.color
-        }()
-        let arrow = direction == .call ? "▲" : (direction == .put ? "▼" : "•")
-        let regimeTag: String = {
-            if isTrapRisk { return "TRAP" }
-            guard let regime else { return "HTF" }
-            switch regime {
-            case .trending: return "TRD"
-            case .meanReverting: return "MRV"
-            case .chopOrRandomWalk: return "RNG"
-            }
-        }()
-
+    /// Per-TF directional bias strip using `orchestrator.htfBiasByTimeframe`:
+    /// renders `—` cleanly whenever a timeframe has fewer than 12 bars (`nil`).
+    private var accurateHTFBiasStrip: some View {
+        let items: [(Timeframe, String)] = [(.m5, "5m"), (.m10, "10m"), (.m30, "30m")]
         return HStack(spacing: 4) {
-            ForEach(["5m", "10m", "30m"], id: \.self) { label in
-                Text("\(label)\(arrow)")
+            ForEach(items, id: \.0) { tf, label in
+                let bias = orchestrator.htfBiasByTimeframe[tf] ?? nil
+                let symbol: String = {
+                    switch bias {
+                    case .call: return "▲"
+                    case .put: return "▼"
+                    case .none: return "—"
+                    }
+                }()
+                let col: Color = {
+                    switch bias {
+                    case .call: return palette.bullish.color
+                    case .put: return palette.bearish.color
+                    case .none: return palette.textSecondary.color
+                    }
+                }()
+                Text("\(label)\(symbol)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(biasColor)
+                    .foregroundStyle(col)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(biasColor.opacity(0.14)))
+                    .background(Capsule().fill(col.opacity(0.14)))
             }
-            Text(regimeTag)
-                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                .foregroundStyle(isTrapRisk ? palette.warning.color : palette.textSecondary.color)
         }
     }
 
     private func expiryTargetPillText(for sig: LockedSignal) -> String {
         if sig.expiryHorizon == .s5 { return "+5s Spot" }
         if sig.expiryHorizon == .s30 { return "+30s Spot" }
-        if sig.expiryMode == .timer { return "+\(sig.expiryHorizon.displayLabel) Spot" }
-        return sig.rolledToNextCandle ? "Next :00" : "Current :00"
+        if sig.expiryMode == .timer { return "+\(sig.expiryHorizon.displayLabel) Timer" }
+        return sig.rolledToNextCandle ? "Next Candle" : "Current Candle"
     }
 
-    private func formattedCountdown(for sig: LockedSignal) -> String {
-        let rem = max(0, orchestrator.candleCountdownSeconds)
-        return String(format: "%02ds", rem)
+    private func plainEnglishSafeMarginLabel(_ state: SafeMarginState) -> String {
+        switch state {
+        case .optimal:
+            return "Good Entry Zone"
+        case .marginal:
+            return "Wait for Small Pullback"
+        case .doNotChase:
+            return "Too Late — Skip"
+        case .deepPullbackCaution:
+            return "Deep Pullback — Caution"
+        case .closingSoon, .cutoffLocked, .expiredWaitNext:
+            return "Closing Soon"
+        case .invalidated:
+            return "Setup Broken"
+        }
     }
 
     private func safeMarginColor(_ state: SafeMarginState) -> Color {
@@ -539,64 +576,94 @@ public struct SignalDecisionCardView: View {
     private var compactHeadlineText: String {
         switch orchestrator.armingState {
         case .noSignalFound:
-            return "NO SIGNAL FOUND"
-        case .blocked:
-            return "BLOCKED"
-        case .loadingHistory(let loaded, let target):
-            return "LOADING \(loaded)/\(target)"
-        case .autoScrolling(let attempt):
-            return "AUTO-SCROLL #\(attempt)"
-        case .manualScrollRequired(let loaded, let target):
-            return "SCROLL LEFT (\(loaded)/\(target))"
-        case .scanningPhase(let phase):
-            return phase.displayLabel.uppercased()
-        case .disciplineTelemetryOnly:
-            return "DISCIPLINE MODE"
-        case .aborted(_, let reason):
-            return "SKIPPED: \(reason.uppercased())"
+            return "WAIT — NO SETUP"
+        case .blocked, .disciplineTelemetryOnly:
+            return "PAUSED — SAFETY GUARD"
+        case .loadingHistory, .autoScrolling:
+            return "LOADING HISTORY"
+        case .manualScrollRequired:
+            return "MORE HISTORY NEEDED"
+        case .scanningPhase:
+            return "SCANNING CHART"
+        case .aborted:
+            return "WAIT — SKIPPED"
         case .idle:
             return "READY"
         case .scanning:
             return "SCANNING"
         case .lockedSignal(let sig):
-            return sig.direction == .call ? "CALL ▲" : "PUT ▼"
+            return sig.direction == .call ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)"
         case .confirmed(let cand, _):
-            return cand.direction == .call ? "CALL ▲" : "PUT ▼"
+            return cand.direction == .call ? "BUY ▲ (CALL)" : "SELL ▼ (PUT)"
         case .arming(let cand, _):
-            return cand.direction == .call ? "ARM CALL" : "ARM PUT"
+            return cand.direction == .call ? "PREPARING BUY ▲" : "PREPARING SELL ▼"
         }
     }
 
     private var compactSubtitleText: String {
         switch orchestrator.armingState {
         case .noSignalFound(let reason):
-            return reason.displayLabel
+            return plainEnglishNoSignalReason(reason)
         case .blocked(let reason):
-            return reason.displayLabel
-        case .loadingHistory(let loaded, let target):
-            return "Hydrating \(loaded)/\(target) closed bars before confluence lock"
+            return plainEnglishBlockReason(reason)
+        case .loadingHistory(let loaded, _):
+            return "Collecting candles (\(loaded)/\(orchestrator.fastStartMinBars) for Quick Scan)"
         case .autoScrolling:
-            return orchestrator.scrollbackStatusMessage ?? "Loading deeper chart candles..."
+            return orchestrator.historyProgressText.isEmpty ? "Loading deeper chart candles..." : orchestrator.historyProgressText
         case .manualScrollRequired(let loaded, let target):
-            return "Drag chart left to load \(target - loaded) more bars"
+            return "Tap Load History or drag chart left (\(loaded)/\(target))"
         case .scanningPhase(let phase):
             return phase.displayLabel
         case .disciplineTelemetryOnly(let reason):
             return reason
-        case .aborted(let sym, let reason):
-            return "\(sym) • \(reason)"
+        case .aborted(_, let reason):
+            return reason
         case .idle:
             return orchestrator.activeChartSymbol.isEmpty
-                ? "Open any Quotex chart or tap Scan"
-                : "Tap Scan or wait for next closed candle"
+                ? "Open any Quotex chart to begin"
+                : "Tap Scan or wait for the next candle close"
         case .scanning:
-            return "Evaluating 5-family orthogonal confluence"
+            return "Checking trend, levels, momentum & safety filters"
         case .lockedSignal(let sig):
             return sig.rationale
         case .confirmed(let cand, _):
             return "\(cand.displayName) • \(cand.bucket.expiryHorizon.displayLabel)"
         case .arming(let cand, _):
-            return "Arming \(cand.displayName) • \(cand.bucket.expiryHorizon.displayLabel)"
+            return "Confirming \(cand.displayName) • \(cand.bucket.expiryHorizon.displayLabel)"
+        }
+    }
+
+    private func plainEnglishNoSignalReason(_ reason: NoSignalReason) -> String {
+        switch reason {
+        case .insufficientConfluence(let aligned, let required):
+            return "Only \(aligned) of \(required) checks agree — waiting for a cleaner move"
+        case .opposingStrongFactor:
+            return "Mixed signals across indicators — skipping to protect win rate"
+        case .hardVeto(let detail):
+            return "Filtered out: \(detail)"
+        case .latencyOrJitterExceeded:
+            return "Price feed is choppy — waiting for stable quotes"
+        case .uncalibratedShadowOnly(let samples, let required):
+            return "Learning this setup (\(samples)/\(required) tracked trades)"
+        case .belowEVFloor:
+            return "Expected edge too small at current payout"
+        case .other(let msg):
+            return msg
+        }
+    }
+
+    private func plainEnglishBlockReason(_ reason: BlockReason) -> String {
+        switch reason {
+        case .payoutTooLow(let actualPct, let minPct):
+            return "Payout \(Int(actualPct.rounded()))% is below your \(Int(minPct.rounded()))% minimum"
+        case .toxicMarket:
+            return "Choppy or manipulative OTC price action detected"
+        case .riskLocked:
+            return "Daily risk or cooldown safety rule is active"
+        case .cutoffBlocked:
+            return "Too close to candle close — waiting for next candle"
+        case .telemetryUnhealthy(let msg):
+            return "Feed check paused signals: \(msg)"
         }
     }
 }

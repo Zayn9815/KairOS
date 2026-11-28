@@ -603,6 +603,13 @@ public enum TradingSession: String, Sendable, Codable {
     case rolloverBlackout
 }
 
+public enum WarmupTier: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case cold
+    case fastStart
+    case standard
+    case fullQuant
+}
+
 public struct RegimeSnapshot: Sendable, Equatable {
     public let regime: MarketRegime
     public let hurstH2: Double
@@ -625,6 +632,7 @@ public struct RegimeSnapshot: Sendable, Equatable {
     public let session: TradingSession
     /// Normalized [0.5, 1.0] for RankScore.
     public let regimeWeight: Double
+    public let warmupTier: WarmupTier
 
     public init(
         regime: MarketRegime,
@@ -641,7 +649,8 @@ public struct RegimeSnapshot: Sendable, Equatable {
         ouGamma: Double?,
         ouHalfLifeBars: Double?,
         session: TradingSession,
-        regimeWeight: Double
+        regimeWeight: Double,
+        warmupTier: WarmupTier = .fullQuant
     ) {
         self.regime = regime
         self.hurstH2 = hurstH2
@@ -658,6 +667,7 @@ public struct RegimeSnapshot: Sendable, Equatable {
         self.ouHalfLifeBars = ouHalfLifeBars
         self.session = session
         self.regimeWeight = regimeWeight
+        self.warmupTier = warmupTier
     }
 }
 
@@ -1317,6 +1327,9 @@ public struct DOMStateSnapshot: Sendable, Codable, Equatable {
     public let balanceText: String?
     public let crowdCallRatio: Double?
     public let capturedAt: TimeInterval
+    public let chartTimeframeSec: Int?
+    public let domLivePrice: Double?
+    public let candleCountdownSec: Int?
 
     public init(
         symbol: String? = nil,
@@ -1328,7 +1341,10 @@ public struct DOMStateSnapshot: Sendable, Codable, Equatable {
         isDemo: Bool? = nil,
         balanceText: String? = nil,
         crowdCallRatio: Double? = nil,
-        capturedAt: TimeInterval = Date().timeIntervalSince1970
+        capturedAt: TimeInterval = Date().timeIntervalSince1970,
+        chartTimeframeSec: Int? = nil,
+        domLivePrice: Double? = nil,
+        candleCountdownSec: Int? = nil
     ) {
         self.symbol = symbol
         self.assetLabel = assetLabel
@@ -1340,6 +1356,9 @@ public struct DOMStateSnapshot: Sendable, Codable, Equatable {
         self.balanceText = balanceText
         self.crowdCallRatio = crowdCallRatio
         self.capturedAt = capturedAt
+        self.chartTimeframeSec = chartTimeframeSec
+        self.domLivePrice = domLivePrice
+        self.candleCountdownSec = candleCountdownSec
     }
 }
 
@@ -1453,6 +1472,7 @@ public struct LockedSignal: Sendable, Equatable, Identifiable {
     public let rolledToNextCandle: Bool
     public let rationale: String
     public let legacyCandidate: SignalCandidate?
+    public let warmupTier: WarmupTier
 
     public var scope: ActiveLockScope { key.scope }
 
@@ -1494,7 +1514,8 @@ public struct LockedSignal: Sendable, Equatable, Identifiable {
         isShadowOnly: Bool = false,
         rolledToNextCandle: Bool = false,
         rationale: String = "",
-        legacyCandidate: SignalCandidate? = nil
+        legacyCandidate: SignalCandidate? = nil,
+        warmupTier: WarmupTier = .fullQuant
     ) {
         self.id = id
         self.key = key
@@ -1534,5 +1555,6 @@ public struct LockedSignal: Sendable, Equatable, Identifiable {
         self.rolledToNextCandle = rolledToNextCandle
         self.rationale = rationale
         self.legacyCandidate = legacyCandidate
+        self.warmupTier = warmupTier
     }
 }

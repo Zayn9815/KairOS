@@ -86,6 +86,7 @@ public enum DatabaseBootstrap {
         config.foreignKeysEnabled = true
         config.busyMode = .timeout(5.0)
         config.maximumReaderCount = 4
+        config.observesSuspensionNotifications = true
         config.label = label
         return try DatabasePool(path: url.path, configuration: config)
     }

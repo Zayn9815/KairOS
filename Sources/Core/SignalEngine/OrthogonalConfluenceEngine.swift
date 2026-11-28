@@ -65,23 +65,41 @@ public enum OrthogonalConfluenceEngine {
         requestedExpiry: ExpiryHorizon = .s60,
         serverNow: TimeInterval? = nil,
         liveNewsShockVeto: String? = nil,
-        crowdTrapReading: CrowdTrapReading? = nil
+        crowdTrapReading: CrowdTrapReading? = nil,
+        fastStartMinBars: Int = 15,
+        calibratedSampleCount: Int? = nil
     ) -> ConfluenceEvaluation {
+        let minBars = max(10, min(35, fastStartMinBars))
         let nowEpoch = serverNow ?? (candles.last.map { $0.openTime + TimeInterval(timeframe.rawValue) } ?? Date().timeIntervalSince1970)
-        let regime = RegimeClassifier.classify(candles: candles, timeframe: timeframe, marketKind: marketKind)
+        let rawRegime = RegimeClassifier.classify(
+            candles: candles,
+            timeframe: timeframe,
+            marketKind: marketKind,
+            fastStartMinBars: minBars
+        )
         let quant = QuantMathEngine.evaluateSnapshot(candles: candles, timeframe: timeframe)
+        let warmupTier = rawRegime.warmupTier
+        let isFastStart = (warmupTier == .fastStart)
 
         let closes = candles.map(\.close)
-        let atrSeries = VectorIndicators.wilderATR(candles: candles, period: 14)
+        let atrPeriod = isFastStart ? min(10, max(2, candles.count - 1)) : 14
+        let bbPeriod = isFastStart ? max(5, min(14, candles.count)) : 20
+        let kcPeriod = isFastStart ? max(5, min(14, candles.count)) : 20
+        let rsiPeriod = isFastStart ? min(14, max(2, candles.count - 1)) : 14
+
+        let atrSeries = VectorIndicators.wilderATR(candles: candles, period: atrPeriod)
+        let ema5Series = VectorIndicators.ema(values: closes, period: 5)
         let ema9Series = VectorIndicators.ema(values: closes, period: 9)
+        let ema14Series = VectorIndicators.ema(values: closes, period: 14)
         let ema21Series = VectorIndicators.ema(values: closes, period: 21)
-        let rsi14Series = VectorIndicators.rsi(closes: closes, period: 14)
-        let bb2Series = VectorIndicators.bollingerBands(closes: closes, period: 20, multiplier: 2.0)
-        let bb25Series = VectorIndicators.bollingerBands(closes: closes, period: 20, multiplier: 2.5)
-        let kcSeries = VectorIndicators.keltnerChannel(candles: candles, period: 20, atrMultiplier: 1.5)
+        let rsi7Series = VectorIndicators.rsi(closes: closes, period: 7)
+        let rsi14Series = VectorIndicators.rsi(closes: closes, period: rsiPeriod)
+        let bb2Series = VectorIndicators.bollingerBands(closes: closes, period: bbPeriod, multiplier: 2.0)
+        let bb25Series = VectorIndicators.bollingerBands(closes: closes, period: bbPeriod, multiplier: 2.5)
+        let kcSeries = VectorIndicators.keltnerChannel(candles: candles, period: kcPeriod, atrMultiplier: 1.5)
         let adxSeries = VectorIndicators.adx(candles: candles, period: 14)
         let bbwSeries = VectorIndicators.bollingerBandWidthSeries(bb: bb2Series)
-        let linRegSeries = VectorIndicators.linRegMomentum(candles: candles, period: 20)
+        let linRegSeries = VectorIndicators.linRegMomentum(candles: candles, period: bbPeriod)
 
         let idx = max(0, candles.count - 1)
         let curATR = atrSeries.last ?? 0.0001
@@ -106,6 +124,44 @@ public enum OrthogonalConfluenceEngine {
         )
         let isSqueezeExempt = (s4Vote != nil)
 
+        // Pin-risk check: in Tier 1 Fast-Start bypass 120-bar EWMA low-vol percentile;
+        // always keep Doji cluster & dead-feed active; exempt S4 squeeze release from low-vol block only.
+        let ewmaSnap = VectorIndicators.ewmaVolatilityAndPinRisk(candles: candles, timeframe: timeframe)
+        let isDeadFeed = !curATR.isFinite || curATR <= 1e-12
+        let effectivePinBlocked: Bool = {
+            if ewmaSnap.isDojiClusterBlocked || isDeadFeed {
+                return true
+            }
+            if isFastStart {
+                return false
+            }
+            return ewmaSnap.isLowVolBlocked && !isSqueezeExempt
+        }()
+
+        let regime: RegimeSnapshot
+        if rawRegime.isPinRiskBlocked != effectivePinBlocked {
+            regime = RegimeSnapshot(
+                regime: rawRegime.regime,
+                hurstH2: rawRegime.hurstH2,
+                varianceRatio4: rawRegime.varianceRatio4,
+                zStar4: rawRegime.zStar4,
+                chop14: rawRegime.chop14,
+                ewmaVolatility: rawRegime.ewmaVolatility,
+                ewmaVolPercentile120: rawRegime.ewmaVolPercentile120,
+                isPinRiskBlocked: effectivePinBlocked,
+                kalmanLevel: rawRegime.kalmanLevel,
+                kalmanVelocity: rawRegime.kalmanVelocity,
+                kalmanInnovationZ: rawRegime.kalmanInnovationZ,
+                ouGamma: rawRegime.ouGamma,
+                ouHalfLifeBars: rawRegime.ouHalfLifeBars,
+                session: rawRegime.session,
+                regimeWeight: rawRegime.regimeWeight,
+                warmupTier: rawRegime.warmupTier
+            )
+        } else {
+            regime = rawRegime
+        }
+
         let features = FeatureSnapshot(
             symbol: symbol,
             marketKind: marketKind,
@@ -126,8 +182,8 @@ public enum OrthogonalConfluenceEngine {
             isSqueezeReleaseExempt: isSqueezeExempt
         )
 
-        // Compute S2 Dynamic S/R zones + brick-wall clearance
-        let zones = detectDynamicSRZones(candles: candles, atr14: curATR)
+        // Compute S2 Dynamic S/R zones (micro swings in Tier 1, full zones in Tier 2/3) + brick-wall clearance
+        let zones = detectDynamicSRZones(candles: candles, atr14: curATR, isFastStart: isFastStart)
         let (nearestZone, distStructATR, callClearanceATR, putClearanceATR) = computeStructureClearance(
             close: curClose,
             atr14: curATR,
@@ -156,17 +212,28 @@ public enum OrthogonalConfluenceEngine {
             return requestedExpiry
         }()
 
-        guard candles.count >= 35, let barT = curBar, curATR > 1e-12 else {
+        guard candles.count >= minBars, let barT = curBar, curATR > 1e-12 else {
             return makeEmptyEvaluation(
                 features: features,
                 psych: psych,
                 desiredExpiry: defaultDesiredExpiry,
-                reason: .other("Insufficient bars (\(candles.count)/35)")
+                reason: .other("Insufficient bars (\(candles.count)/\(minBars))")
             )
         }
 
-        // Quant hard vetoes (VRR > 2.50, PE_4 > 0.92, tieFraction > 0.30)
-        if let qVeto = quant.hardVetoReason {
+        // Quant hard vetoes:
+        // - Tier 1 Fast-Start: bypass 100-bar VRR and PE_4; keep tieFraction > 0.30 hard veto.
+        // - Tier 2/3: enforce full quant.hardVetoReason.
+        if isFastStart {
+            if quant.entropy.tieFraction > 0.30 {
+                return makeEmptyEvaluation(
+                    features: features,
+                    psych: psych,
+                    desiredExpiry: defaultDesiredExpiry,
+                    reason: .hardVeto(String(format: "Flat/Stale Price Action (Tie %.0f%% > 30%%)", quant.entropy.tieFraction * 100.0))
+                )
+            }
+        } else if let qVeto = quant.hardVetoReason {
             return makeEmptyEvaluation(
                 features: features,
                 psych: psych,
@@ -175,9 +242,6 @@ public enum OrthogonalConfluenceEngine {
             )
         }
 
-        // Pin-risk check (with S4 squeeze-release bar t exemption for low-vol block only)
-        let ewmaSnap = VectorIndicators.ewmaVolatilityAndPinRisk(candles: candles, timeframe: timeframe)
-        let effectivePinBlocked = ewmaSnap.isDojiClusterBlocked || (ewmaSnap.isLowVolBlocked && !isSqueezeExempt)
         if effectivePinBlocked {
             return makeEmptyEvaluation(
                 features: features,
@@ -200,22 +264,41 @@ public enum OrthogonalConfluenceEngine {
 
         var familyVotes: [ConfirmationItem] = []
 
-        // F1: Macro HTF Structure (5m / 10m / 30m)
+        // F1: Macro HTF Structure (5m / 10m / 30m) — in Tier 1 Fast-Start, fall back to causal EMA(5/9/14)+Kalman anchor if HTF < 12 bars
         let htfBars = selectMacroHTFBars(timeframe: timeframe, htfMap: htfCandlesByTimeframe, fallback: candles)
-        let f1Item = evaluateFamilyF1MacroStructure(
-            symbol: symbol,
-            marketKind: marketKind,
-            htfCandles: htfBars,
-            currentPrice: barT.close,
-            serverNow: nowEpoch
-        )
+        let f1Item: ConfirmationItem?
+        if isFastStart && htfBars.count < 12 {
+            f1Item = evaluateFastStartF1Anchor(
+                ema5: ema5Series,
+                ema9: ema9Series,
+                ema14: ema14Series,
+                quant: quant,
+                bar: barT
+            )
+        } else {
+            f1Item = evaluateFamilyF1MacroStructure(
+                symbol: symbol,
+                marketKind: marketKind,
+                htfCandles: htfBars,
+                currentPrice: barT.close,
+                serverNow: nowEpoch
+            ) ?? (isFastStart ? evaluateFastStartF1Anchor(
+                ema5: ema5Series,
+                ema9: ema9Series,
+                ema14: ema14Series,
+                quant: quant,
+                bar: barT
+            ) : nil)
+        }
         if let f1Item { familyVotes.append(f1Item) }
 
-        // F2: Quant Volatility (S1 Mean-Reversion OR S4 Squeeze Breakout)
+        // F2: Quant Volatility (S1 Mean-Reversion sweep-and-reclaim OR S4 Squeeze Breakout)
         let f2Result = evaluateFamilyF2QuantVolatility(
             candles: candles,
+            bb2Series: bb2Series,
             features: features,
-            s4Vote: s4Vote
+            s4Vote: s4Vote,
+            isFastStart: isFastStart
         )
         if let f2Veto = f2Result.hardVeto {
             return makeEmptyEvaluation(
@@ -237,22 +320,26 @@ public enum OrthogonalConfluenceEngine {
             familyVotes.append(f3Item)
         }
 
-        // F4: HTF Momentum (S3a / S3b + Live FX Intra-Candle Phase)
+        // F4: HTF Momentum (S3a / S3b + Fast-Start EMA(5/9/14) + Live FX Intra-Candle Phase)
         let f4Result = evaluateFamilyF4HTFMomentum(
             candles: candles,
             timeframe: timeframe,
             marketKind: marketKind,
+            ema5: ema5Series,
             ema9: ema9Series,
+            ema14: ema14Series,
             ema21: ema21Series,
+            rsi7: rsi7Series,
             rsi14: rsi14Series,
             features: features,
             htfCandles: htfBars,
             expirySec: Double(defaultDesiredExpiry.rawValue),
-            serverNow: nowEpoch
+            serverNow: nowEpoch,
+            isFastStart: isFastStart
         )
         if let f4Item = f4Result.item { familyVotes.append(f4Item) }
 
-        // F5: OTC S5 Exhaustion (OTC-only) OR Manual 5s/30s S6 Microstructure (5s/30s-only)
+        // F5: OTC S5 Exhaustion (4-bar in Tier 1, 5-bar in Tier 2/3) OR Manual 5s/30s S6 OR Fast-Start EMA Tick Imbalance
         let f5Result = evaluateFamilyF5MicroOrOTC(
             candles: candles,
             timeframe: timeframe,
@@ -260,7 +347,8 @@ public enum OrthogonalConfluenceEngine {
             atr14: curATR,
             quant: quant,
             htfCandles: htfBars,
-            recentTicks: recentTicks
+            recentTicks: recentTicks,
+            isFastStart: isFastStart
         )
         if let f5Veto = f5Result.hardVeto {
             return makeEmptyEvaluation(
@@ -290,7 +378,6 @@ public enum OrthogonalConfluenceEngine {
             aligned = putVotes
             opposing = callVotes
         } else if !callVotes.isEmpty {
-            // Tie-break by strong count, then average quality
             let callStrong = callVotes.filter { $0.strength == .strong }.count
             let putStrong = putVotes.filter { $0.strength == .strong }.count
             if callStrong != putStrong {
@@ -383,9 +470,9 @@ public enum OrthogonalConfluenceEngine {
         }
 
         // Anchor & Trigger structural requirement:
-        // Anchor = F1 on Live; F1 or F3 on OTC. Trigger = F2, F4, or F5.
+        // Anchor = F1 on Live; F1 or F3 on OTC (or F3 in Fast-Start when HTF < 12 bars). Trigger = F2, F4, or F5.
         let hasAnchor: Bool
-        if marketKind == .live {
+        if marketKind == .live && !isFastStart {
             hasAnchor = aligned.contains { $0.family == .macroStructure }
         } else {
             hasAnchor = aligned.contains { $0.family == .macroStructure || $0.family == .dynamicSRPsychology }
@@ -404,18 +491,61 @@ public enum OrthogonalConfluenceEngine {
             )
         }
 
-        // Exact 4-Tier Mapping
+        // Exact 4-Tier Mapping with Continuous 3-Tier Confidence Caps & Soft PE_3 Penalty
         let sAligned = aligned.filter { $0.strength == .strong }.count
-        let eligibleFamilies = (marketKind == .live && timeframe.rawValue >= Timeframe.m1.rawValue) ? 4 : 5
+        let eligibleFamilies = (marketKind == .live && timeframe.rawValue >= Timeframe.m1.rawValue && !isFastStart) ? 4 : 5
         let qBar = aligned.map(\.quality).reduce(0.0, +) / Double(max(1, aligned.count))
 
-        let tier = Self.mapConfluenceTier(
+        let rawTier = Self.mapConfluenceTier(
             nEff: nEff,
             sAligned: sAligned,
             eligibleFamilies: eligibleFamilies
         )
-        let tierRange = tier.rangePct
-        let pct = tierRange.lowerBound + Int((Double(tierRange.upperBound - tierRange.lowerBound) * max(0.0, min(1.0, qBar))).rounded())
+        let tierRange = rawTier.rangePct
+        var pct = tierRange.lowerBound + Int((Double(tierRange.upperBound - tierRange.lowerBound) * max(0.0, min(1.0, qBar))).rounded())
+
+        // Soft -6% noise penalty for Miller-Madow PE_3 high-noise warning below N = 65
+        if warmupTier != .fullQuant && quant.entropy.isHighNoiseWarning {
+            pct -= 6
+        }
+
+        // Enforce continuous 3-tier confidence ceilings:
+        // Tier 1 (.fastStart): <= 78%
+        // Tier 2 (.standard):  <= 85%
+        // Tier 3 Uncalibrated: <= 91%
+        // Tier 3 Full Maturity (N >= 120 && >= 30 calibrated trades): <= 96%
+        let confidenceCeiling: Int
+        switch warmupTier {
+        case .cold:
+            confidenceCeiling = 0
+        case .fastStart:
+            confidenceCeiling = 78
+        case .standard:
+            confidenceCeiling = 85
+        case .fullQuant:
+            let hasFullMaturity = candles.count >= 120 && (calibratedSampleCount ?? 0) >= StatisticalCalibration.minCalibratedSampleCount
+            confidenceCeiling = hasFullMaturity ? 96 : 91
+        }
+        pct = min(pct, confidenceCeiling)
+
+        // Suppress actionable signals below 72% across all tiers
+        guard pct >= 72 else {
+            return ConfluenceEvaluation(
+                direction: nil, primaryStrategyID: nil, desiredExpiry: defaultDesiredExpiry,
+                tier: nil, confluencePct: max(0, pct), effectiveConfirmations: nEff, strongConfirmations: sAligned,
+                alignedItems: aligned, allItems: familyVotes,
+                noSignalReason: .insufficientConfluence(aligned: nEff, required: 3),
+                featureSnapshot: features, psychology: psych,
+                hasConfirmedSweepReclaimWick: hasSweepWick
+            )
+        }
+
+        let effectiveTier: ConfluenceTier = {
+            if pct >= 92 { return .elite }
+            if pct >= 86 { return .veryStrong }
+            if pct >= 80 { return .higher }
+            return .high
+        }()
 
         let primaryStrategy = selectPrimaryStrategyID(
             aligned: aligned,
@@ -428,7 +558,7 @@ public enum OrthogonalConfluenceEngine {
             direction: candidateDirection,
             primaryStrategyID: primaryStrategy,
             desiredExpiry: defaultDesiredExpiry,
-            tier: tier,
+            tier: effectiveTier,
             confluencePct: pct,
             effectiveConfirmations: nEff,
             strongConfirmations: sAligned,
@@ -673,6 +803,42 @@ public enum OrthogonalConfluenceEngine {
         return nil
     }
 
+    /// Causal Tier-1 Fast-Start macro anchor using EMA(5/9/14) alignment + Joseph Kalman velocity
+    /// when HTF candles have < 12 bars.
+    private static func evaluateFastStartF1Anchor(
+        ema5: [Double],
+        ema9: [Double],
+        ema14: [Double],
+        quant: QuantMathSnapshot,
+        bar: ClosedCandle
+    ) -> ConfirmationItem? {
+        guard let e5 = ema5.last, let e9 = ema9.last, let e14 = ema14.last else { return nil }
+        let bullStack = e5 > e9 && e9 > e14
+        let bearStack = e5 < e9 && e9 < e14
+
+        if bullStack || (quant.kalman.velocityZ >= 0.80 && bar.close >= e9) {
+            return ConfirmationItem(
+                family: .macroStructure,
+                direction: .call,
+                strength: .standard,
+                quality: bullStack ? 0.68 : 0.56,
+                label: "F1 Fast-Start Bullish Trend",
+                detail: String(format: "EMA5/9/14 bull • VelZ %+.2f", quant.kalman.velocityZ)
+            )
+        }
+        if bearStack || (quant.kalman.velocityZ <= -0.80 && bar.close <= e9) {
+            return ConfirmationItem(
+                family: .macroStructure,
+                direction: .put,
+                strength: .standard,
+                quality: bearStack ? 0.68 : 0.56,
+                label: "F1 Fast-Start Bearish Trend",
+                detail: String(format: "EMA5/9/14 bear • VelZ %+.2f", quant.kalman.velocityZ)
+            )
+        }
+        return nil
+    }
+
     /// DST-aware London (`08:00–08:30 Europe/London`) and New York (`08:00–08:30 America/New_York` FX
     /// or `09:30–10:00 America/New_York` indices) Judas Swing killzone check.
     public static func isInDSTJudasWindow(symbol: String, utcEpoch: TimeInterval) -> Bool {
@@ -706,44 +872,70 @@ public enum OrthogonalConfluenceEngine {
 
     private static func evaluateFamilyF2QuantVolatility(
         candles: [ClosedCandle],
+        bb2Series: [BollingerReading],
         features: FeatureSnapshot,
-        s4Vote: ConfirmationItem?
+        s4Vote: ConfirmationItem?,
+        isFastStart: Bool
     ) -> (item: ConfirmationItem?, hardVeto: String?) {
         // S4 Squeeze Breakout takes precedence when squeeze release fires in trending/release regime
         if let s4Vote, features.regime.regime != .meanReverting {
             return (s4Vote, nil)
         }
 
-        // S1 Quant Mean-Reversion
-        guard features.regime.regime == .meanReverting, let bar = candles.last else {
+        // S1 Quant Mean-Reversion (Sweep-and-Reclaim Rule)
+        guard features.regime.regime == .meanReverting,
+              candles.count >= 2,
+              bb2Series.count == candles.count
+        else {
             return (s4Vote, nil)
         }
 
-        // Hard veto if ADX(14) > 35 && rising
-        if features.adx14.adx > 35.0 && features.adx14.isRising {
-            return (nil, String(format: "S1 ADX Trend Veto (ADX %.1f > 35 rising)", features.adx14.adx))
-        }
-        guard features.adx14.adx <= 30.0 && !features.adx14.isRising else {
-            return (nil, nil)
-        }
-        guard !features.quant.volatility.isMeanReversionVetoed else {
-            return (nil, nil)
+        let idx = candles.count - 1
+        let prev = idx - 1
+        let bar = candles[idx]
+        let prevBar = candles[prev]
+        let bb = bb2Series[idx]
+        let prevBB = bb2Series[prev]
+
+        if !isFastStart {
+            // Hard veto if ADX(14) > 35 && rising
+            if features.adx14.adx > 35.0 && features.adx14.isRising {
+                return (nil, String(format: "S1 ADX Trend Veto (ADX %.1f > 35 rising)", features.adx14.adx))
+            }
+            guard features.adx14.adx <= 30.0 && !features.adx14.isRising else {
+                return (nil, nil)
+            }
+            guard !features.quant.volatility.isMeanReversionVetoed else {
+                return (nil, nil)
+            }
         }
 
-        let range = max(bar.high - bar.low, 1e-12)
+        guard bb.stdDev > 1e-12 else { return (nil, nil) }
+
+        let prevStd = prevBB.stdDev > 1e-12 ? prevBB.stdDev : bb.stdDev
+        let zLowBar = (bar.low - bb.middle) / bb.stdDev
+        let zLowPrev = (prevBar.low - prevBB.middle) / prevStd
+        let zLow = min(zLowBar, zLowPrev)
+
+        let zHighBar = (bar.high - bb.middle) / bb.stdDev
+        let zHighPrev = (prevBar.high - prevBB.middle) / prevStd
+        let zHigh = max(zHighBar, zHighPrev)
+
         let lwr = VectorIndicators.lowerWickRatio(of: bar)
         let uwr = VectorIndicators.upperWickRatio(of: bar)
-        let absZ = abs(features.quant.zLow)
 
-        // Bullish S1 CALL: pierces lower BB(20, 2.0) & KC(20, 1.5), closes back inside, |Z_low| >= 2.2, wick >= 0.35
-        if bar.low < features.bb20_2.lower
-            && bar.low < features.kc20_15.lower
-            && bar.close > features.bb20_2.lower
-            && features.quant.zLow <= -2.2
-            && lwr >= 0.35
+        // BUY (CALL): (bar[t].low <= bb.lower OR bar[t-1].low <= prevBB.lower)
+        //             AND zLow <= -2.0 AND bar[t].close > bb.lower
+        //             AND (bar[t].close > bar[t].open OR lwr >= 0.35)
+        let sweptLower = (bar.low <= bb.lower) || (prevBar.low <= prevBB.lower)
+        if sweptLower
+            && zLow <= -2.0
+            && bar.close > bb.lower
+            && (bar.close > bar.open || lwr >= 0.35)
         {
-            let isStrong = (absZ >= 2.6 && bar.low < features.bb20_25.lower && lwr >= 0.50)
-            let q = min(1.0, 0.55 + (min(absZ, 3.5) - 2.2) * 0.25 + lwr * 0.25)
+            let absZ = abs(zLow)
+            let isStrong = (absZ >= 2.5 && (bar.low <= features.bb20_25.lower || lwr >= 0.45))
+            let q = min(1.0, 0.58 + (min(absZ, 3.5) - 2.0) * 0.22 + lwr * 0.22)
             return (
                 ConfirmationItem(
                     family: .quantVolatility,
@@ -751,21 +943,24 @@ public enum OrthogonalConfluenceEngine {
                     strength: isStrong ? .strong : .standard,
                     quality: q,
                     label: "F2 S1 Quant MR",
-                    detail: String(format: "Z=%.2f ADX=%.1f LWR=%.0f%%", features.quant.zLow, features.adx14.adx, lwr * 100)
+                    detail: String(format: "Zlow=%.2f LWR=%.0f%%", zLow, lwr * 100)
                 ),
                 nil
             )
         }
 
-        // Bearish S1 PUT: pierces upper BB(20, 2.0) & KC(20, 1.5), closes back inside, |Z_low| >= 2.2, wick >= 0.35
-        if bar.high > features.bb20_2.upper
-            && bar.high > features.kc20_15.upper
-            && bar.close < features.bb20_2.upper
-            && features.quant.zLow >= 2.2
-            && uwr >= 0.35
+        // SELL (PUT): (bar[t].high >= bb.upper OR bar[t-1].high >= prevBB.upper)
+        //             AND zHigh >= +2.0 AND bar[t].close < bb.upper
+        //             AND (bar[t].close < bar[t].open OR uwr >= 0.35)
+        let sweptUpper = (bar.high >= bb.upper) || (prevBar.high >= prevBB.upper)
+        if sweptUpper
+            && zHigh >= 2.0
+            && bar.close < bb.upper
+            && (bar.close < bar.open || uwr >= 0.35)
         {
-            let isStrong = (absZ >= 2.6 && bar.high > features.bb20_25.upper && uwr >= 0.50)
-            let q = min(1.0, 0.55 + (min(absZ, 3.5) - 2.2) * 0.25 + uwr * 0.25)
+            let absZ = abs(zHigh)
+            let isStrong = (absZ >= 2.5 && (bar.high >= features.bb20_25.upper || uwr >= 0.45))
+            let q = min(1.0, 0.58 + (min(absZ, 3.5) - 2.0) * 0.22 + uwr * 0.22)
             return (
                 ConfirmationItem(
                     family: .quantVolatility,
@@ -773,13 +968,12 @@ public enum OrthogonalConfluenceEngine {
                     strength: isStrong ? .strong : .standard,
                     quality: q,
                     label: "F2 S1 Quant MR",
-                    detail: String(format: "Z=%.2f ADX=%.1f UWR=%.0f%%", features.quant.zLow, features.adx14.adx, uwr * 100)
+                    detail: String(format: "Zhigh=%.2f UWR=%.0f%%", zHigh, uwr * 100)
                 ),
                 nil
             )
         }
 
-        _ = range
         return (nil, nil)
     }
 
@@ -853,27 +1047,33 @@ public enum OrthogonalConfluenceEngine {
 
     // MARK: - Family F3: Dynamic S/R (S2) + Psychology Modifier (Exact Single-Vote Contract)
 
-    private static func detectDynamicSRZones(candles: [ClosedCandle], atr14: Double) -> [SRZone] {
-        guard candles.count >= 25, atr14 > 1e-12 else { return [] }
+    private static func detectDynamicSRZones(
+        candles: [ClosedCandle],
+        atr14: Double,
+        isFastStart: Bool = false
+    ) -> [SRZone] {
+        let minNeeded = isFastStart ? 10 : 25
+        guard candles.count >= minNeeded, atr14 > 1e-12 else { return [] }
         let lastClose = candles[candles.count - 1].close
         let tol = max(0.35 * atr14, 0.00005 * lastClose)
-        let lookbackStart = max(2, candles.count - 140)
-        let scanEnd = candles.count - 2
+        let lookbackStart = isFastStart ? 0 : max(2, candles.count - 140)
+        let scanEnd = candles.count - 1
 
-        var candidateLevels: [(price: Double, isSupport: Bool)] = []
-        if scanEnd > lookbackStart + 2 {
+        var candidateLevels: [(idx: Int, price: Double, isSupport: Bool)] = []
+        if scanEnd > lookbackStart + 1 {
             for i in (lookbackStart + 1)..<scanEnd {
                 if candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low {
-                    candidateLevels.append((candles[i].low, true))
+                    candidateLevels.append((i, candles[i].low, true))
                 }
                 if candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high {
-                    candidateLevels.append((candles[i].high, false))
+                    candidateLevels.append((i, candles[i].high, false))
                 }
             }
         }
 
-        // Cluster candidates within tolerance and enforce >= 3 touches >= 8 bars apart,
-        // invalidated by 2 consecutive closes beyond zone or > 6 touches.
+        let minTouches = isFastStart ? 2 : 3
+        let minBarSpacing = isFastStart ? 2 : 8
+
         var zones: [SRZone] = []
         var visited = [Bool](repeating: false, count: candidateLevels.count)
 
@@ -905,7 +1105,7 @@ public enum OrthogonalConfluenceEngine {
                     } else {
                         consecutiveBreaks = 0
                     }
-                    if c.low <= level + tol && c.low >= level - tol && (b - lastTouchBar) >= 8 {
+                    if c.low <= level + tol && c.low >= level - tol && (b - lastTouchBar) >= minBarSpacing {
                         touches += 1
                         lastTouchBar = b
                     }
@@ -916,17 +1116,41 @@ public enum OrthogonalConfluenceEngine {
                     } else {
                         consecutiveBreaks = 0
                     }
-                    if c.high >= level - tol && c.high <= level + tol && (b - lastTouchBar) >= 8 {
+                    if c.high >= level - tol && c.high <= level + tol && (b - lastTouchBar) >= minBarSpacing {
                         touches += 1
                         lastTouchBar = b
                     }
                 }
             }
 
-            if !invalidated && touches >= 3 && touches <= 6 {
+            if !invalidated && touches >= minTouches && touches <= 6 {
                 zones.append(SRZone(level: level, isSupport: seed.isSupport, touches: touches))
             }
         }
+
+        // Tier-1 Fast-Start micro S/R fallback: latest unbroken causal swing + round number confluence
+        if isFastStart && zones.isEmpty {
+            let roundStep = roundNumberStep(for: lastClose)
+            if let latestSupport = candidateLevels.reversed().first(where: { $0.isSupport }) {
+                let broken = candles[(latestSupport.idx + 1)..<candles.count].contains { $0.close < latestSupport.price - tol }
+                if !broken {
+                    zones.append(SRZone(level: latestSupport.price, isSupport: true, touches: 1))
+                }
+            }
+            if let latestResist = candidateLevels.reversed().first(where: { !$0.isSupport }) {
+                let broken = candles[(latestResist.idx + 1)..<candles.count].contains { $0.close > latestResist.price + tol }
+                if !broken {
+                    zones.append(SRZone(level: latestResist.price, isSupport: false, touches: 1))
+                }
+            }
+            if roundStep > 0 {
+                let nearestRound = round(lastClose / roundStep) * roundStep
+                if abs(lastClose - nearestRound) <= tol {
+                    zones.append(SRZone(level: nearestRound, isSupport: lastClose >= nearestRound, touches: 2))
+                }
+            }
+        }
+
         return zones
     }
 
@@ -955,7 +1179,7 @@ public enum OrthogonalConfluenceEngine {
             }
         }
 
-        // Also check round-number brick-wall clearance (.000 / .500 / .00)
+        // Also check proportional round-number brick-wall clearance
         let roundStep = roundNumberStep(for: close)
         if roundStep > 0 {
             let nextUp = ceil(close / roundStep) * roundStep
@@ -1013,57 +1237,74 @@ public enum OrthogonalConfluenceEngine {
         )
     }
 
-    // MARK: - Family F4: HTF Momentum (S3a Pullback / S3b Expansion + Live Intra-Candle Phase)
+    // MARK: - Family F4: HTF Momentum (S3a Pullback / S3b Expansion + Fast-Start + Live Intra-Candle Phase)
 
     private static func evaluateFamilyF4HTFMomentum(
         candles: [ClosedCandle],
         timeframe: Timeframe,
         marketKind: MarketKind,
+        ema5: [Double],
         ema9: [Double],
+        ema14: [Double],
         ema21: [Double],
+        rsi7: [Double],
         rsi14: [Double],
         features: FeatureSnapshot,
         htfCandles: [ClosedCandle],
         expirySec: Double,
-        serverNow: TimeInterval
+        serverNow: TimeInterval,
+        isFastStart: Bool
     ) -> (item: ConfirmationItem?, hardVeto: String?) {
-        guard features.regime.regime == .trending, candles.count >= 25 else {
+        let minNeeded = isFastStart ? 10 : 25
+        guard features.regime.regime == .trending, candles.count >= minNeeded else {
             return (nil, nil)
         }
         let idx = candles.count - 1
         let prev = idx - 1
         let bar = candles[idx]
-        let bullishStack = ema9[idx] > ema21[idx]
-        let bearishStack = ema9[idx] < ema21[idx]
+
+        let fastEMA = isFastStart ? ema5 : ema9
+        let slowEMA = isFastStart ? ema14 : ema21
+        let activeRSI = isFastStart ? rsi7 : rsi14
+
+        let bullishStack = isFastStart ? (ema5[idx] > ema9[idx] && ema9[idx] > ema14[idx]) : (ema9[idx] > ema21[idx])
+        let bearishStack = isFastStart ? (ema5[idx] < ema9[idx] && ema9[idx] < ema14[idx]) : (ema9[idx] < ema21[idx])
         guard bullishStack || bearishStack else { return (nil, nil) }
 
         let dir: TradeDirection = bullishStack ? .call : .put
 
-        // S3a: 2-6 bar pullback into EMA9/21 + RSI(14) reset
+        // S3a: pullback into EMA ribbon + RSI reset
         var pullbackBars = 0
-        for i in stride(from: prev, through: max(0, prev - 6), by: -1) {
+        let lookback = isFastStart ? 4 : 6
+        for i in stride(from: prev, through: max(0, prev - lookback), by: -1) {
             let against = (dir == .call) ? (candles[i].close < candles[i].open) : (candles[i].close > candles[i].open)
             if against { pullbackBars += 1 }
         }
         let touchedRibbon = (dir == .call)
-            ? (bar.low <= max(ema9[idx], ema21[idx]) && bar.close > bar.open)
-            : (bar.high >= min(ema9[idx], ema21[idx]) && bar.close < bar.open)
+            ? (bar.low <= max(fastEMA[idx], slowEMA[idx]) && bar.close > bar.open)
+            : (bar.high >= min(fastEMA[idx], slowEMA[idx]) && bar.close < bar.open)
         let rsiReset = (dir == .call)
-            ? ((40.0...62.0).contains(rsi14[idx]) && rsi14[idx] >= rsi14[prev])
-            : ((38.0...60.0).contains(rsi14[idx]) && rsi14[idx] <= rsi14[prev])
-        let s3a = (2...6).contains(pullbackBars) && touchedRibbon && rsiReset
+            ? ((38.0...65.0).contains(activeRSI[idx]) && activeRSI[idx] >= activeRSI[prev])
+            : ((35.0...62.0).contains(activeRSI[idx]) && activeRSI[idx] <= activeRSI[prev])
+        let minPullback = isFastStart ? 1 : 2
+        let s3a = (minPullback...6).contains(pullbackBars) && touchedRibbon && rsiReset
 
-        // S3b: Post-squeeze expansion alignment: EMA9/21 stacked in d, expanding spread, CHOP(14) < 38.2
-        let spreadNow = abs(ema9[idx] - ema21[idx])
-        let spreadPrev = abs(ema9[prev] - ema21[prev])
-        let s3b = (spreadNow > spreadPrev) && (features.regime.chop14 < 38.2)
+        // S3b: Expansion alignment: EMA stacked in d, expanding spread, low CHOP
+        let spreadNow = abs(fastEMA[idx] - slowEMA[idx])
+        let spreadPrev = abs(fastEMA[prev] - slowEMA[prev])
+        let chopLimit = isFastStart ? 48.0 : 38.2
+        let s3b = (spreadNow > spreadPrev) && (features.regime.chop14 < chopLimit)
             && ((dir == .call && bar.close > bar.open) || (dir == .put && bar.close < bar.open))
 
         guard s3a || s3b else { return (nil, nil) }
 
-        // Live FX Intra-Candle Phase check against parent HTF bar
+        // Live FX Intra-Candle Phase check against parent HTF bar (when HTF >= 12 bars)
         var strength: ConfirmationStrength = (s3a && s3b) ? .strong : .standard
-        if marketKind == .live, let htfTF = htfCandles.last?.timeframe, htfTF.rawValue > timeframe.rawValue {
+        if marketKind == .live,
+           htfCandles.count >= 12,
+           let htfTF = htfCandles.last?.timeframe,
+           htfTF.rawValue > timeframe.rawValue
+        {
             let htfWidth = Double(htfTF.rawValue)
             let htfOpen = floor(serverNow / htfWidth) * htfWidth
             let elapsedHTF = max(0.0, serverNow - htfOpen)
@@ -1088,13 +1329,13 @@ public enum OrthogonalConfluenceEngine {
                 strength: strength,
                 quality: quality,
                 label: label,
-                detail: String(format: "CHOP=%.1f RSI=%.1f", features.regime.chop14, rsi14[idx])
+                detail: String(format: "CHOP=%.1f RSI=%.1f", features.regime.chop14, activeRSI[idx])
             ),
             nil
         )
     }
 
-    // MARK: - Family F5: OTC S5 Exhaustion (OTC-only) OR Manual 5s/30s S6 Microstructure
+    // MARK: - Family F5: OTC S5 Exhaustion OR Manual 5s/30s S6 Microstructure OR Fast-Start Tick Imbalance
 
     private static func evaluateFamilyF5MicroOrOTC(
         candles: [ClosedCandle],
@@ -1103,7 +1344,8 @@ public enum OrthogonalConfluenceEngine {
         atr14: Double,
         quant: QuantMathSnapshot,
         htfCandles: [ClosedCandle],
-        recentTicks: [RawTick]
+        recentTicks: [RawTick],
+        isFastStart: Bool
     ) -> (item: ConfirmationItem?, hardVeto: String?) {
         // Manual 5s / 30s -> S6 Microstructure
         if timeframe.isUltraShortManualOnly {
@@ -1130,8 +1372,12 @@ public enum OrthogonalConfluenceEngine {
             // Test signed directions d in {+1 (CALL), -1 (PUT)}
             for dir in [TradeDirection.call, TradeDirection.put] {
                 let d = dir.sign
-                // 6A Micro-Snapback: d * Z_kalman <= -2.6 + >= 2 reversal ticks reclaiming >= 20% of spike
-                let s6a = (d * zK <= -2.6) && micro.reversalTickCount >= 2 && micro.spikeReclaimRatio >= 0.20
+                let dInt = (dir == .call) ? 1 : -1
+                // 6A Micro-Snapback: requires signed reversalDirectionSign == d (+1 CALL, -1 PUT)
+                let s6a = (d * zK <= -2.6)
+                    && micro.reversalDirectionSign == dInt
+                    && micro.reversalTickCount >= 2
+                    && micro.spikeReclaimRatio >= 0.20
                 // 6B Micro-Impulse: d * TDI >= +0.65 && HTF_bias == d && d * Z_kalman in [1.2, 2.2]
                 let s6b = (d * micro.tdi >= 0.65)
                     && (Double(htfBias) == d)
@@ -1155,14 +1401,35 @@ public enum OrthogonalConfluenceEngine {
             return (nil, nil)
         }
 
-        // OTC-only S5 Streak Exhaustion into Round Number
+        // Fast-Start EMA Tick Imbalance (|I_t| >= 0.35) when live ticks exist
+        if isFastStart && recentTicks.count >= 4 {
+            let (imbalance, thetaNorm) = QuantMathEngine.computeEMATickImbalance(ticks: recentTicks)
+            if abs(imbalance) >= 0.35 {
+                let dir: TradeDirection = imbalance > 0 ? .call : .put
+                let isStrong = abs(imbalance) >= 0.65
+                return (
+                    ConfirmationItem(
+                        family: .microExhaustion,
+                        direction: dir,
+                        strength: isStrong ? .strong : .standard,
+                        quality: min(1.0, 0.55 + abs(imbalance) * 0.40),
+                        label: "F5 Tick Order-Flow",
+                        detail: String(format: "EMA Imb %+.2f • Theta %+.2f", imbalance, thetaNorm)
+                    ),
+                    nil
+                )
+            }
+        }
+
+        // OTC-only S5 Streak Exhaustion into Round Number (4-bar in Tier 1, 5-bar in Tier 2/3)
         guard marketKind == .otc, candles.count >= 10, let barT = candles.last else {
             return (nil, nil)
         }
 
         let signedStreak = quant.markov.signedStreakLength
         let streakLen = abs(signedStreak)
-        guard streakLen >= 5 else { return (nil, nil) }
+        let minStreak = isFastStart ? 4 : 5
+        guard streakLen >= minStreak else { return (nil, nil) }
 
         let streakIsBullish = signedStreak > 0
         let fadeDirection: TradeDirection = streakIsBullish ? .put : .call
@@ -1195,7 +1462,7 @@ public enum OrthogonalConfluenceEngine {
             return (nil, "S5 Marubozu Runaway Veto (Streak \(streakLen))")
         }
 
-        // Round-number proximity (.000 / .500 / .00 <= 0.35 * ATR14)
+        // Round-number proximity (<= 0.35 * ATR14)
         let roundStep = roundNumberStep(for: barT.close)
         let nearestRound = round(barT.close / roundStep) * roundStep
         let distRoundATR = abs(barT.close - nearestRound) / max(atr14, 1e-12)
@@ -1244,11 +1511,15 @@ public enum OrthogonalConfluenceEngine {
         return .s2DynamicSRRejection
     }
 
-    private static func roundNumberStep(for price: Double) -> Double {
+    /// Price-scale-proportional round-number grid step (prevents false Veto 4 brick-wall locks on BTC/XAU/Indices).
+    public static func roundNumberStep(for price: Double) -> Double {
+        if price >= 20_000.0 { return 500.0 }
+        if price >= 5_000.0 { return 100.0 }
+        if price >= 1_000.0 { return 10.0 }
         if price >= 500.0 { return 5.0 }
         if price >= 50.0 { return 0.50 }
-        if price >= 5.0 { return 0.05 }
-        return 0.005 // .000 and .500 on major FX (e.g., 1.08000 / 1.08500)
+        if price >= 10.0 { return 0.05 }
+        return 0.0050 // .000 and .500 on major FX (e.g., 1.08000 / 1.08500)
     }
 
     private static func makeEmptyEvaluation(

@@ -26,9 +26,10 @@ public struct ExposureCorrelationGuard: ExposureGuarding, Sendable {
         signalTimeframe: Timeframe,
         minRequiredEV: Double
     ) -> [SignalCandidate] {
-        // 1. Hard pre-ranking vetoes
+        // 1. Hard pre-ranking vetoes (exempt S4 Squeeze Breakout from low-vol pin-risk compression block)
         let eligible = candidates.filter { cand in
-            guard !cand.regime.isPinRiskBlocked else { return false }
+            let isS4Exempt = cand.bucket.strategyID == .s4SqueezeBreakout
+            guard !cand.regime.isPinRiskBlocked || isS4Exempt else { return false }
             guard cand.regime.chop14 <= 61.8 else { return false }
             if cand.bucket.marketKind == .otc && cand.toxicScore >= OTCToxicPairRadar.toxicAutoSkipThreshold {
                 return false

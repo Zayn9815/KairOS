@@ -142,7 +142,7 @@ public actor CandleAggregator {
             forming.close = tick.price
             forming.tickCount += 1
 
-            if forming.priceAtT0 == nil && elapsed >= 0.0 {
+            if forming.priceAtT0 == nil && elapsed <= 0.45 {
                 forming.priceAtT0 = tick.price
             }
             if forming.priceAtT05 == nil && elapsed >= 0.5 {
@@ -213,8 +213,69 @@ public actor CandleAggregator {
     }
 
     public func seedHistory(timeframe: Timeframe, bars: [ClosedCandle]) {
-        guard enabledTimeframes.contains(timeframe) else { return }
-        let sorted = bars.sorted { $0.openTime < $1.openTime }
+        guard enabledTimeframes.contains(timeframe), !bars.isEmpty else { return }
+
+        var byOpenTime: [Int64: ClosedCandle] = [:]
+        if let existing = historyByTimeframe[timeframe] {
+            for bar in existing where bar.openTime.isFinite {
+                byOpenTime[Int64(bar.openTime.rounded())] = bar
+            }
+        }
+
+        for bar in bars {
+            guard bar.openTime.isFinite,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+                  bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0
+            else { continue }
+            let tsKey = Int64(bar.openTime.rounded())
+            if let prior = byOpenTime[tsKey] {
+                if prior.payoutSource == .liveCaptured && bar.payoutSource != .liveCaptured {
+                    continue
+                }
+                let merged = ClosedCandle(
+                    symbol: bar.symbol,
+                    timeframe: bar.timeframe,
+                    openTime: Double(tsKey),
+                    open: prior.payoutSource == .liveCaptured ? prior.open : bar.open,
+                    high: prior.payoutSource == .liveCaptured ? prior.high : max(bar.open, bar.close, bar.high, bar.low),
+                    low: prior.payoutSource == .liveCaptured ? prior.low : min(bar.open, bar.close, bar.high, bar.low),
+                    close: prior.payoutSource == .liveCaptured ? prior.close : bar.close,
+                    payoutPct: prior.payoutSource == .liveCaptured ? prior.payoutPct : (bar.payoutPct ?? prior.payoutPct),
+                    payoutSource: (prior.payoutSource == .liveCaptured || bar.payoutSource == .liveCaptured) ? .liveCaptured : bar.payoutSource,
+                    priceAtT0: prior.priceAtT0 ?? bar.priceAtT0,
+                    priceAtT05: prior.priceAtT05 ?? bar.priceAtT05,
+                    priceAtT10: prior.priceAtT10 ?? bar.priceAtT10,
+                    priceAtT20: prior.priceAtT20 ?? bar.priceAtT20,
+                    second55Price: prior.second55Price ?? bar.second55Price,
+                    tickCount: prior.tickCount ?? bar.tickCount,
+                    lateWindowStartPrice: prior.lateWindowStartPrice ?? bar.lateWindowStartPrice,
+                    lateWindowDurationSec: prior.lateWindowDurationSec ?? bar.lateWindowDurationSec
+                )
+                byOpenTime[tsKey] = merged
+            } else {
+                byOpenTime[tsKey] = ClosedCandle(
+                    symbol: bar.symbol,
+                    timeframe: bar.timeframe,
+                    openTime: Double(tsKey),
+                    open: bar.open,
+                    high: max(bar.open, bar.close, bar.high, bar.low),
+                    low: min(bar.open, bar.close, bar.high, bar.low),
+                    close: bar.close,
+                    payoutPct: bar.payoutPct,
+                    payoutSource: bar.payoutSource,
+                    priceAtT0: bar.priceAtT0,
+                    priceAtT05: bar.priceAtT05,
+                    priceAtT10: bar.priceAtT10,
+                    priceAtT20: bar.priceAtT20,
+                    second55Price: bar.second55Price,
+                    tickCount: bar.tickCount,
+                    lateWindowStartPrice: bar.lateWindowStartPrice,
+                    lateWindowDurationSec: bar.lateWindowDurationSec
+                )
+            }
+        }
+
+        let sorted = byOpenTime.values.sorted { $0.openTime < $1.openTime }
         let cap = timeframe.rawValue <= 60 ? 500 : 300
         historyByTimeframe[timeframe] = Array(sorted.suffix(min(maxCachedBarsPerTimeframe, cap)))
     }

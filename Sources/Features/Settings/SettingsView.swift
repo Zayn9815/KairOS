@@ -1,12 +1,11 @@
 import Security
 import SwiftUI
 
-/// Redesigned KairOS v2 Settings hub:
-/// - Prepends v2 controls (Recovery Policy Mode A/B, Min Payout 70–95%, History Target 200–500,
-///   4 WCAG Themes, Audio/Haptics toggles + 5 synthesized cue tests, Bridge Diagnostics) persisted
-///   strictly via `MarketDataStore` (`AppMetaKey`, zero `UserDefaults`).
-/// - Preserves all 6 core cards (Scanning/Strategy, Alerts/Haptics/PiP, Anti-Tilt/Sandbox,
-///   Crash/Protocol Diagnostics, 7-Day Signing/Backup, Optional OANDA Keychain).
+/// Friendly KairOS v2.1 Settings hub:
+/// - Persists ALL preferences strictly via `MarketDataStore` (`AppMetaKey`, zero `UserDefaults`).
+/// - Full-width Mode A / Mode B radio cards, Quick Scan Warmup (10/15/20 candles), Voice Readouts,
+///   1-tap Load Back-Market History with live progress & Stop, Risk Guard copy aligned with
+///   `SessionRiskGuard`, zero raw `.sqlite` filenames, and `palette.onAccentText.color` on accented CTAs.
 @MainActor
 public struct SettingsView: View {
     @Bindable public var container: KairosAppContainer
@@ -25,6 +24,7 @@ public struct SettingsView: View {
 
     private var crashLogger: CrashAndErrorLogger { CrashAndErrorLogger.shared }
     private var themeManager: KairOSThemeManager { KairOSThemeManager.shared }
+    private var palette: KairOSPalette { themeManager.currentPalette }
 
     public init(
         container: KairosAppContainer,
@@ -46,24 +46,24 @@ public struct SettingsView: View {
                         if let statusBanner {
                             Text(statusBanner)
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(ArcticGlassTheme.mintCall)
+                                .foregroundStyle(palette.bullish.color)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(Capsule().fill(ArcticGlassTheme.flatThermalSurface))
+                                .background(Capsule().fill(palette.flatThermalSurface.color))
                         }
 
                         // Quick Help Hint
                         HStack(spacing: 8) {
                             Image(systemName: "info.circle.fill")
-                                .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                                .foregroundStyle(palette.accent.color)
                             Text("Tap any (i) icon for a plain-English summary and recommended setting.")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(ArcticGlassTheme.textSecondary)
+                                .foregroundStyle(palette.textSecondary.color)
                             Spacer()
                         }
                         .padding(.horizontal, 4)
 
-                        // MARK: - Prepended KairOS v2 Controls
+                        // MARK: - Core Signal, Staking, Theme, Audio & History Cards
                         v2EngineAndRiskCard
                         v2ThemePickerCard
                         v2AudioAndCuesCard
@@ -82,12 +82,12 @@ public struct SettingsView: View {
                     .padding(.bottom, 32)
                 }
             }
-            .navigationTitle("Kairos Settings")
+            .navigationTitle("KairOS Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                        .foregroundStyle(palette.accent.color)
                         .fontWeight(.bold)
                 }
             }
@@ -98,16 +98,16 @@ public struct SettingsView: View {
                 oandaAccountID = KeychainSecretHelper.read(key: "kairos.oanda.account_id") ?? ""
                 oandaToken = KeychainSecretHelper.read(key: "kairos.oanda.token") ?? ""
             }
-            .alert("Reset Demo Sandbox?", isPresented: $showResetDemoAlert) {
+            .alert("Reset Demo Practice Account?", isPresented: $showResetDemoAlert) {
                 Button("Cancel", role: .cancel) {}
-                Button("Reset Demo Ledger", role: .destructive) {
+                Button("Reset Demo Account", role: .destructive) {
                     Task {
                         try? await container.orchestrator.resetDemoSandbox()
-                        statusBanner = "Demo ledger reset (Real & Shadow pools untouched)"
+                        statusBanner = "Demo account reset (Real account & chart history untouched)"
                     }
                 }
             } message: {
-                Text("This wipes ONLY ledger_demo.sqlite (Demo fills, Demo equity, and Demo RiskGuard lockouts). Your Real ledger, Shadow calibration history, and market candles are never touched.")
+                Text("This clears only your Demo trade history, Demo balance, and Demo lockouts. Your Real trade history, calibration data, and chart history are never touched.")
             }
             .sheet(isPresented: $showShareSheet) {
                 ActivityShareSheet(items: backupShareURLs)
@@ -116,56 +116,82 @@ public struct SettingsView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - v2 Card A: Recovery Policy, Min Payout Floor & History Target
+    // MARK: - Card A: Staking Mode, Quick Scan Warmup, Min Payout & History Depth
 
     private var v2EngineAndRiskCard: some View {
         let minPayoutPct = Int((container.orchestrator.minPayoutRatio * 100.0).rounded())
 
         return ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 12) {
-                sectionTitle("KairOS v2 Engine & Recovery", icon: "cpu.fill", color: ArcticGlassTheme.arcticCyan)
+                sectionTitle("Signals, Staking & Warmup", icon: "cpu.fill", color: palette.accent.color)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Recovery Policy")
+                // Full-width Radio Cards for Mode A vs Mode B (no clipped segmented labels)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Staking Mode")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        .foregroundStyle(palette.textSecondary.color)
+
+                    stakingModeRadioCard(
+                        policy: .singleSniper,
+                        title: "Mode A — Safe Flat Stake",
+                        subtitle: "Same base stake every trade. Zero recovery multipliers, -5.0% daily stop."
+                    )
+
+                    stakingModeRadioCard(
+                        policy: .oneStepRecovery,
+                        title: "Mode B — 1-Step Recovery",
+                        subtitle: "At most 1 capped recovery trade (≤2.30×) on a high-conviction setup; -6.0% daily stop."
+                    )
+                }
+
+                Divider().overlay(palette.border.color)
+
+                // Quick Scan Warmup (10 / 15 / 20 candles)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Quick Scan Warmup")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary.color)
+                        Spacer()
+                        Text("\(container.orchestrator.fastStartMinBars) candles")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.accent.color)
+                    }
                     Picker(
-                        "Recovery Policy",
+                        "Quick Scan Warmup",
                         selection: Binding(
-                            get: { container.orchestrator.recoveryPolicy },
-                            set: { policy in
+                            get: { container.orchestrator.fastStartMinBars },
+                            set: { bars in
                                 Task {
-                                    await container.orchestrator.setRecoveryPolicy(policy)
-                                    statusBanner = "Policy set to \(policy == .singleSniper ? "Mode A (Single Sniper)" : "Mode B (1-Step Recovery)")"
+                                    await container.orchestrator.setFastStartMinBars(bars)
+                                    statusBanner = "Quick Scan starts after \(bars) candles"
                                 }
                             }
                         )
                     ) {
-                        Text("Mode A • Single Sniper").tag(RecoveryPolicy.singleSniper)
-                        Text("Mode B • 1-Step Recovery").tag(RecoveryPolicy.oneStepRecovery)
+                        Text("10 candles").tag(10)
+                        Text("15 candles").tag(15)
+                        Text("20 candles").tag(20)
                     }
                     .pickerStyle(.segmented)
-                    Text(
-                        container.orchestrator.recoveryPolicy == .singleSniper
-                            ? "Flat fractional staking; zero recovery multipliers."
-                            : "At most 1 gated Step-1 recovery (>=4F confluence + positive cycle EV); Step-2 hard tilt lockout."
-                    )
-                    .font(.system(size: 11))
-                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    Text("Signals begin quickly at \(container.orchestrator.fastStartMinBars) candles (capped ≤78%) and upgrade automatically as more chart history loads.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.textSecondary.color)
                 }
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Minimum Payout Floor")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            .foregroundStyle(palette.textPrimary.color)
                         Spacer()
                         Text("\(minPayoutPct)%")
                             .font(.system(size: 13, weight: .black, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(ArcticGlassTheme.mintCall)
+                            .foregroundStyle(palette.bullish.color)
                     }
                     Slider(
                         value: Binding(
@@ -178,24 +204,24 @@ public struct SettingsView: View {
                         in: 70...95,
                         step: 1
                     )
-                    .tint(ArcticGlassTheme.mintCall)
-                    Text("Default 80%. Pairs below floor are vetoed; HUD pill turns amber (< floor) or crimson (< floor - 10%).")
+                    .tint(palette.bullish.color)
+                    Text("Default 80%. Pairs paying below this floor are skipped automatically.")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        .foregroundStyle(palette.textSecondary.color)
                 }
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Chart History Target Bars")
+                        Text("Back-Market History Depth")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            .foregroundStyle(palette.textPrimary.color)
                         Spacer()
-                        Text("\(container.orchestrator.historyTargetBars) bars")
+                        Text("\(container.orchestrator.historyTargetBars) candles")
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                            .foregroundStyle(palette.accent.color)
                     }
                     Picker(
                         "History Target",
@@ -217,12 +243,51 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - v2 Card B: 4 WCAG 2.1 AA Themes
+    private func stakingModeRadioCard(
+        policy: RecoveryPolicy,
+        title: String,
+        subtitle: String
+    ) -> some View {
+        let isSelected = (container.orchestrator.recoveryPolicy == policy)
+        return Button {
+            Task {
+                await container.orchestrator.setRecoveryPolicy(policy)
+                statusBanner = "Staking set to \(title)"
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(isSelected ? palette.bullish.color : palette.textSecondary.color)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(palette.textPrimary.color)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.textSecondary.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.flatThermalSurface.color))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isSelected ? palette.bullish.color : palette.border.color, lineWidth: isSelected ? 1.5 : 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Card B: 4 WCAG 2.1 AA Themes
 
     private var v2ThemePickerCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
-                sectionTitle("WCAG 2.1 AA Theme", icon: "paintpalette.fill", color: ArcticGlassTheme.violetAccent)
+                sectionTitle("Appearance & Contrast Theme", icon: "paintpalette.fill", color: palette.accent.color)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(KairOSThemeID.allCases) { themeID in
@@ -250,7 +315,7 @@ public struct SettingsView: View {
                                     .font(.system(size: 12, weight: .bold, design: .rounded))
                                     .foregroundStyle(pal.textPrimary.color)
                                     .lineLimit(1)
-                                Text(pal.usesBlur ? "Glass + Scrim" : "True OLED • 0 Blur")
+                                Text(pal.usesBlur ? "Glass + Dark Scrim" : "Pure OLED • Zero Blur")
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(pal.textSecondary.color)
                             }
@@ -269,14 +334,14 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - v2 Card C: Synthesized Zero-Asset Audio & 5 Sound Test Buttons
+    // MARK: - Card C: Audio Cues, Voice Readouts & Haptics
 
     private var v2AudioAndCuesCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
-                sectionTitle("Synthesized Audio & Haptics", icon: "waveform.circle.fill", color: ArcticGlassTheme.mintCall)
+                sectionTitle("Sound Alerts, Voice & Haptics", icon: "waveform.circle.fill", color: palette.bullish.color)
 
-                Toggle("Synthesized PCM WAV Cues", isOn: Binding(
+                Toggle("Signal Sound Alerts", isOn: Binding(
                     get: { container.feedbackEngine.audioEnabled },
                     set: { enabled in
                         container.feedbackEngine.audioEnabled = enabled
@@ -284,7 +349,7 @@ public struct SettingsView: View {
                     }
                 ))
                 .font(.system(size: 13, weight: .semibold))
-                .tint(ArcticGlassTheme.mintCall)
+                .tint(palette.bullish.color)
 
                 Toggle("Tactile Haptics", isOn: Binding(
                     get: { container.feedbackEngine.hapticsEnabled },
@@ -294,21 +359,30 @@ public struct SettingsView: View {
                     }
                 ))
                 .font(.system(size: 13, weight: .semibold))
-                .tint(ArcticGlassTheme.mintCall)
+                .tint(palette.bullish.color)
 
-                Text("5 Zero-Asset Sound Tests (44.1 kHz 16-bit WAV)")
+                Toggle("Voice Readouts", isOn: Binding(
+                    get: { container.orchestrator.voiceReadoutsEnabled },
+                    set: { enabled in
+                        Task { await container.orchestrator.setVoiceReadoutsEnabled(enabled) }
+                    }
+                ))
+                .font(.system(size: 13, weight: .semibold))
+                .tint(palette.bullish.color)
+
+                Text("Preview Sound Cues")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    .foregroundStyle(palette.textSecondary.color)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 7) {
                     ForEach(AudioCue.allCases) { cue in
                         let col: Color = {
                             switch cue {
-                            case .scannerLoop: return ArcticGlassTheme.arcticCyan
-                            case .buyLock: return ArcticGlassTheme.mintCall
-                            case .sellLock: return ArcticGlassTheme.crimsonPut
-                            case .noSignal: return ArcticGlassTheme.neutralMuted
-                            case .safeMarginReached: return ArcticGlassTheme.violetAccent
+                            case .scannerLoop: return palette.accent.color
+                            case .buyLock: return palette.bullish.color
+                            case .sellLock: return palette.bearish.color
+                            case .noSignal: return palette.neutral.color
+                            case .safeMarginReached: return palette.warning.color
                             }
                         }()
                         hapticTestPill(cue.displayName, color: col) {
@@ -320,40 +394,59 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - v2 Card D: Bridge & Latency Diagnostics
+    // MARK: - Card D: Instant History Loader & Connection Status
 
     private var v2BridgeDiagnosticsCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Bridge & Clock Diagnostics", icon: "antenna.radiowaves.left.and.right", color: ArcticGlassTheme.arcticCyan)
+                sectionTitle("Chart History & Connection", icon: "antenna.radiowaves.left.and.right", color: palette.accent.color)
 
-                diagRow("WebSocket Sniffer", container.bridgeController.isConnected ? "Connected (\(container.bridgeController.totalFramesCaptured) frames)" : "Standby")
-                diagRow("WS Ping RTT", container.orchestrator.wsRttMs.map { String(format: "%.0f ms", $0) } ?? "—")
+                diagRow("Quotex Feed", container.bridgeController.isConnected ? "Connected (\(container.bridgeController.totalFramesCaptured) frames)" : "Standby")
+                diagRow("Active Chart Candles", "\(container.orchestrator.activeBarCount) / \(container.orchestrator.historyTargetBars)")
+                if !container.orchestrator.historyProgressText.isEmpty {
+                    diagRow("History Status", container.orchestrator.historyProgressText)
+                }
+                diagRow("Ping RTT", container.orchestrator.wsRttMs.map { String(format: "%.0f ms", $0) } ?? "—")
                 diagRow("Tick Latency", container.orchestrator.tickLatencyMs.map { String(format: "%.0f ms", $0) } ?? "—")
-                diagRow("Server Clock Offset", container.orchestrator.serverClockOffsetMs.map { String(format: "%+.0f ms", $0) } ?? "—")
-                diagRow("Scrollback Status", container.orchestrator.scrollbackStatusMessage ?? "Idle")
+                diagRow("Clock Offset", container.orchestrator.serverClockOffsetMs.map { String(format: "%+.0f ms", $0) } ?? "—")
 
                 HStack(spacing: 8) {
-                    Button("Auto-Scroll History") {
-                        container.orchestrator.requestAutoScrollback()
-                        statusBanner = "Auto-scrollback requested (\(container.orchestrator.historyTargetBars) bars)"
+                    Button {
+                        container.orchestrator.triggerManualHistoryLoad()
+                        statusBanner = "Loading back-market history (\(container.orchestrator.historyTargetBars) candles)..."
+                    } label: {
+                        HStack(spacing: 6) {
+                            if container.orchestrator.isLoadingHistory {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                                    .tint(palette.onAccentText.color)
+                            } else {
+                                Image(systemName: "clock.arrow.circlepath")
+                            }
+                            Text(container.orchestrator.isLoadingHistory ? "Loading History..." : "Load Back-Market History")
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(palette.onAccentText.color)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .background(Capsule().fill(palette.bullishAccentGradient))
                     }
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(ArcticGlassTheme.onAccentText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(ArcticGlassTheme.callMintCyanGradient))
+                    .disabled(container.orchestrator.isLoadingHistory)
                     .buttonStyle(.plain)
 
-                    Button("Stop Scroll") {
-                        container.orchestrator.stopAutoScrollback()
+                    if container.orchestrator.isLoadingHistory {
+                        Button("Stop") {
+                            container.orchestrator.stopHistoryLoad()
+                            statusBanner = "History load stopped"
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(palette.onAccentText.color)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(palette.warning.color))
+                        .buttonStyle(.plain)
                     }
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(ArcticGlassTheme.textSecondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(ArcticGlassTheme.flatThermalSurface))
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -363,12 +456,12 @@ public struct SettingsView: View {
         HStack {
             Text(key)
                 .font(.system(size: 12))
-                .foregroundStyle(ArcticGlassTheme.textSecondary)
+                .foregroundStyle(palette.textSecondary.color)
             Spacer()
             Text(value)
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                .foregroundStyle(palette.textPrimary.color)
         }
     }
 
@@ -378,21 +471,26 @@ public struct SettingsView: View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    sectionTitle("Signals & Scanning", icon: "dot.radiowaves.left.and.right", color: ArcticGlassTheme.arcticCyan)
+                    sectionTitle("Scanning Behavior", icon: "dot.radiowaves.left.and.right", color: palette.accent.color)
                     Spacer()
                     InfoTipButton(topic: .scanMode)
                 }
 
-                Text("Anti-Repaint Lock Active: Demo warmup signals require 5-family orthogonal confluence; Real mode requires N≥200 + Holm-Bonferroni verified edge.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+                Toggle("Auto-Scan on Candle Close", isOn: Binding(
+                    get: { container.orchestrator.autoScanEnabled },
+                    set: { enabled in
+                        Task { await container.orchestrator.setAutoScanEnabled(enabled) }
+                    }
+                ))
+                .font(.system(size: 13, weight: .semibold))
+                .tint(palette.bullish.color)
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Scan Mode")
+                    Text("Scan Scope")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        .foregroundStyle(palette.textSecondary.color)
                     Picker(
                         "Scan Mode",
                         selection: Binding(
@@ -400,13 +498,13 @@ public struct SettingsView: View {
                             set: { mode in Task { await container.orchestrator.setScanMode(mode) } }
                         )
                     ) {
-                        Text("Focus (Active Chart)").tag(ScanMode.focus)
-                        Text("Pinned Watchlist (Max 5)").tag(ScanMode.watchlist)
+                        Text("Active Chart").tag(ScanMode.focus)
+                        Text("Watchlist (Max 5)").tag(ScanMode.watchlist)
                     }
                     .pickerStyle(.segmented)
                 }
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 Toggle(
                     isOn: Binding(
@@ -419,17 +517,17 @@ public struct SettingsView: View {
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
-                            Text("Intrabar Entry (CURRENT_CANDLE)")
+                            Text("Mid-Candle Signals (5m/30m/1h)")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                                .foregroundStyle(palette.textPrimary.color)
                             InfoTipButton(topic: .currentCandleMode, iconSize: 14)
                         }
-                        Text("5m/30m/1h only (1m blocked). Can repaint before candle close.")
+                        Text("1m excluded. Can shift before the candle finishes.")
                             .font(.system(size: 11))
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                 }
-                .tint(ArcticGlassTheme.arcticAmber)
+                .tint(palette.warning.color)
 
                 Toggle(
                     isOn: Binding(
@@ -444,15 +542,15 @@ public struct SettingsView: View {
                         HStack(spacing: 4) {
                             Text("OTC Watchlist Subscriptions")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                                .foregroundStyle(palette.textPrimary.color)
                             InfoTipButton(topic: .otcSubscriptions, iconSize: 14)
                         }
-                        Text("Experimental market-data-only stream for pinned OTC pairs (recommended OFF).")
+                        Text("Experimental extra OTC stream for pinned pairs (recommended OFF).")
                             .font(.system(size: 11))
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                 }
-                .tint(ArcticGlassTheme.arcticAmber)
+                .tint(palette.warning.color)
 
                 Toggle(
                     isOn: Binding(
@@ -467,59 +565,38 @@ public struct SettingsView: View {
                         HStack(spacing: 4) {
                             Text("Background Socket Relay")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                                .foregroundStyle(palette.textPrimary.color)
                             InfoTipButton(topic: .backgroundRelay, iconSize: 14)
                         }
-                        Text("Optional 30m/1h background PiP feed; auto-disconnects on foreground return.")
+                        Text("Optional 30m/1h background PiP feed; stops automatically when you return.")
                             .font(.system(size: 11))
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                 }
-                .tint(ArcticGlassTheme.arcticAmber)
+                .tint(palette.warning.color)
             }
         }
     }
 
-    // MARK: - 2. Alerts, Haptics, Voice & Floating PiP
+    // MARK: - 2. Floating PiP HUD
 
     private var alertsHapticsAndPiPCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    sectionTitle("Alerts, Voice & Floating PiP", icon: "bell.badge.waveform.fill", color: ArcticGlassTheme.mintCall)
+                    sectionTitle("Floating Picture-in-Picture HUD", icon: "pip.enter", color: palette.bullish.color)
                     Spacer()
                     InfoTipButton(topic: .pipHud)
                 }
 
-                Toggle("Voice Signal Readouts", isOn: Binding(
-                    get: { container.feedbackEngine.voiceReadoutsEnabled },
-                    set: { container.feedbackEngine.voiceReadoutsEnabled = $0 }
-                ))
-                .font(.system(size: 13, weight: .medium))
-                .tint(ArcticGlassTheme.mintCall)
-
-                HStack(spacing: 8) {
-                    hapticTestPill("Test BUY", color: ArcticGlassTheme.mintCall) {
-                        container.feedbackEngine.testSignature("call")
-                    }
-                    hapticTestPill("Test SELL", color: ArcticGlassTheme.crimsonPut) {
-                        container.feedbackEngine.testSignature("put")
-                    }
-                    hapticTestPill("Test TOXIC", color: ArcticGlassTheme.arcticAmber) {
-                        container.feedbackEngine.testSignature("toxic")
-                    }
-                }
-
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
-
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Floating PiP HUD (16:9)")
+                        Text("Floating Mini Window (16:9)")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            .foregroundStyle(palette.textPrimary.color)
                         Text("\(container.pipCoordinator.statusMessage) • \(container.thermalMonitor.policy.label)")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                     Spacer()
                     Button(container.pipCoordinator.isPiPActive ? "Stop PiP" : "Start PiP") {
@@ -530,53 +607,53 @@ public struct SettingsView: View {
                         }
                     }
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(ArcticGlassTheme.onAccentText)
+                    .foregroundStyle(palette.onAccentText.color)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(Capsule().fill(ArcticGlassTheme.callMintCyanGradient))
+                    .background(Capsule().fill(palette.bullishAccentGradient))
                     .buttonStyle(.plain)
                 }
             }
         }
     }
 
-    // MARK: - 3. Anti-Tilt Psychology & Demo Sandbox
+    // MARK: - 3. Anti-Tilt Safety Guard & Demo Sandbox
 
     private var psychologyAndSandboxCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    sectionTitle("Anti-Tilt Psychology & Risk Guard", icon: "brain.head.profile", color: ArcticGlassTheme.violetAccent)
+                    sectionTitle("Anti-Tilt Safety Rules", icon: "shield.lefthalf.filled", color: palette.accent.color)
                     Spacer()
                     InfoTipButton(topic: .antiTiltRisk)
                 }
 
-                Text("• Stake cap ≤ 2.0% Quarter-Kelly\n• 2 losses or -2.5% DD → Caution ½ Size\n• 3 losses or >1.35× Martingale → 45m Lock\n• -5.0% DD or 10 trades → Daily Stop\n• +6.0% profit → Daily Profit Lock")
+                Text("• Daily Loss Stop: -5.0% (Mode A) / -6.0% (Mode B)\n• Step-1 Recovery Cap: ≤ 2.30× base stake (Mode B only)\n• Cooldown Pauses: 10m (2 losses) • 15m (recovery fail) • 45m (3 losses or oversizing)\n• Daily Profit Lock: +6.0% gain\n• Profit Giveback Guard: locks if peak gain ≥ +4.0% drops by 40%")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(ArcticGlassTheme.textSecondary)
+                    .foregroundStyle(palette.textSecondary.color)
 
                 Button {
                     showResetDemoAlert = true
                 } label: {
-                    Label("Reset Demo Sandbox (Demo Ledger Only)", systemImage: "arrow.counterclockwise")
+                    Label("Reset Demo Practice Account", systemImage: "arrow.counterclockwise")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(ArcticGlassTheme.crimsonPut)
+                        .foregroundStyle(palette.bearish.color)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(ArcticGlassTheme.crimsonPut.opacity(0.14)))
+                        .background(RoundedRectangle(cornerRadius: 12).fill(palette.bearish.color.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    // MARK: - 4. Crash & Error Logs, Protocol Inspector & News Refresh
+    // MARK: - 4. Diagnostics, Protocol Inspector & Macro News
 
     private var diagnosticsLinkCard: some View {
         ArcticGlassCard(
             cornerRadius: 18,
             thermalState: container.thermalMonitor.policy.state,
-            accentBorder: crashLogger.previousCrashReport != nil ? ArcticGlassTheme.crimsonPut : ArcticGlassTheme.arcticCyan
+            accentBorder: crashLogger.previousCrashReport != nil ? palette.bearish.color : palette.accent.color
         ) {
             VStack(spacing: 11) {
                 Button {
@@ -585,23 +662,23 @@ public struct SettingsView: View {
                     HStack {
                         Label("Crash & Error Logs (\(crashLogger.entries.count) events)", systemImage: "doc.text.magnifyingglass")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(crashLogger.previousCrashReport != nil ? ArcticGlassTheme.crimsonPut : ArcticGlassTheme.textPrimary)
+                            .foregroundStyle(crashLogger.previousCrashReport != nil ? palette.bearish.color : palette.textPrimary.color)
                         Spacer()
                         if crashLogger.previousCrashReport != nil {
                             Text("CRASH")
                                 .font(.system(size: 9, weight: .heavy, design: .rounded))
-                                .foregroundStyle(ArcticGlassTheme.onAccentText)
+                                .foregroundStyle(palette.onAccentText.color)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Capsule().fill(ArcticGlassTheme.crimsonPut))
+                                .background(Capsule().fill(palette.bearish.color))
                         }
                         Image(systemName: "chevron.right")
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                 }
                 .buttonStyle(.plain)
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 Button {
                     onOpenInspector()
@@ -609,26 +686,26 @@ public struct SettingsView: View {
                     HStack {
                         Label("Protocol Inspector & Quotex Mirrors", systemImage: "waveform.and.magnifyingglass")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(ArcticGlassTheme.textPrimary)
+                            .foregroundStyle(palette.textPrimary.color)
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                            .foregroundStyle(palette.textSecondary.color)
                     }
                 }
                 .buttonStyle(.plain)
 
-                Divider().overlay(ArcticGlassTheme.textSecondary.opacity(0.2))
+                Divider().overlay(palette.border.color)
 
                 Button {
                     Task {
                         await container.orchestrator.refreshMacroNewsNow()
-                        statusBanner = "ForexFactory high-impact calendar refreshed"
+                        statusBanner = "High-impact economic news calendar refreshed"
                     }
                 } label: {
                     HStack {
-                        Label("Refresh ForexFactory News Calendar", systemImage: "newspaper.fill")
+                        Label("Refresh Economic News Calendar", systemImage: "newspaper.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                            .foregroundStyle(palette.accent.color)
                         Spacer()
                     }
                 }
@@ -637,18 +714,18 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 5. 7-Day Signing Reminder & WAL-Safe Backup
+    // MARK: - 5. 7-Day Signing Reminder & Safe Backup
 
     private var signingAndBackupCard: some View {
         let snap = container.signingReminderScheduler.snapshot
         let barColor: Color = snap.isExpired
-            ? ArcticGlassTheme.crimsonPut
-            : (snap.isUrgent ? ArcticGlassTheme.arcticAmber : ArcticGlassTheme.mintCall)
+            ? palette.bearish.color
+            : (snap.isUrgent ? palette.warning.color : palette.bullish.color)
 
         return ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    sectionTitle("7-Day Signing & Backups", icon: "externaldrive.badge.checkmark", color: ArcticGlassTheme.mintCall)
+                    sectionTitle("7-Day Signing & Backups", icon: "externaldrive.badge.checkmark", color: palette.bullish.color)
                     Spacer()
                     InfoTipButton(topic: .signingBackup)
                 }
@@ -663,28 +740,32 @@ public struct SettingsView: View {
                         .font(.system(size: 12, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(barColor)
-                        Text("Reminders on Day 5 & Day 6 (enable LiveContainer 'Fix Local Notifications').")
-                            .font(.system(size: 10))
-                            .foregroundStyle(ArcticGlassTheme.textSecondary)
+                        Text(
+                            container.signingReminderScheduler.isUsingInAppReminderFallback
+                                ? (container.signingReminderScheduler.inAppReminderStatusMessage ?? "In-app signing reminders active inside LiveContainer.")
+                                : "Reminders scheduled on Day 5 & Day 6."
+                        )
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.textSecondary.color)
                     }
                     Spacer()
                     Button("Refreshed") {
                         Task {
                             await container.signingReminderScheduler.markRefreshedToday()
-                            statusBanner = "7-day signing clock reset & alerts scheduled"
+                            statusBanner = "7-day signing timer reset"
                         }
                     }
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(ArcticGlassTheme.canvasTop)
+                    .foregroundStyle(palette.onAccentText.color)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Capsule().fill(ArcticGlassTheme.callMintCyanGradient))
+                    .background(Capsule().fill(palette.bullishAccentGradient))
                     .buttonStyle(.plain)
                 }
 
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(ArcticGlassTheme.canvasTop.opacity(0.8))
+                        Capsule().fill(palette.flatThermalSurface.color)
                         Capsule().fill(barColor).frame(width: max(4, proxy.size.width * snap.progressFraction))
                     }
                 }
@@ -695,17 +776,17 @@ public struct SettingsView: View {
                 } label: {
                     HStack {
                         if isExportingBackup {
-                            ProgressView().tint(ArcticGlassTheme.canvasTop)
+                            ProgressView().tint(palette.onAccentText.color)
                         } else {
                             Image(systemName: "square.and.arrow.up.on.square.fill")
                         }
-                        Text("Export Backup Now (All 4 Databases)")
+                        Text("Export Full App Backup")
                             .font(.system(size: 13, weight: .bold))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
-                    .foregroundStyle(ArcticGlassTheme.canvasTop)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(ArcticGlassTheme.callMintCyanGradient))
+                    .foregroundStyle(palette.onAccentText.color)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(palette.bullishAccentGradient))
                 }
                 .disabled(isExportingBackup)
                 .buttonStyle(.plain)
@@ -718,24 +799,24 @@ public struct SettingsView: View {
     private var optionalOandaCard: some View {
         ArcticGlassCard(cornerRadius: 18, thermalState: container.thermalMonitor.policy.state) {
             VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Optional OANDA v20 Token (Live Spread Audit)", icon: "key.fill", color: ArcticGlassTheme.arcticCyan)
+                sectionTitle("Optional OANDA Live Spread Audit", icon: "key.fill", color: palette.accent.color)
                 TextField("OANDA Account ID (optional)", text: $oandaAccountID)
                     .font(.system(size: 12, design: .monospaced))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(ArcticGlassTheme.canvasTop.opacity(0.7)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.flatThermalSurface.color))
                 SecureField("OANDA v20 Practice Token (optional)", text: $oandaToken)
                     .font(.system(size: 12, design: .monospaced))
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(ArcticGlassTheme.canvasTop.opacity(0.7)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.flatThermalSurface.color))
                 Button("Save to Keychain") {
                     KeychainSecretHelper.save(key: "kairos.oanda.account_id", value: oandaAccountID)
                     KeychainSecretHelper.save(key: "kairos.oanda.token", value: oandaToken)
-                    statusBanner = "Saved OANDA credentials to Keychain"
+                    statusBanner = "Saved OANDA credentials securely to Keychain"
                 }
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(ArcticGlassTheme.arcticCyan)
+                .foregroundStyle(palette.accent.color)
                 .buttonStyle(.plain)
             }
         }
@@ -750,7 +831,7 @@ public struct SettingsView: View {
                 .foregroundStyle(color)
             Text(title)
                 .font(.system(size: 14, weight: .bold, design: .rounded))
-                .foregroundStyle(ArcticGlassTheme.textPrimary)
+                .foregroundStyle(palette.textPrimary.color)
         }
     }
 
@@ -781,7 +862,7 @@ public struct SettingsView: View {
         do {
             let result = try await container.backupExportService.exportFullBackupNow()
             backupShareURLs = [result.backupDirectoryURL]
-            statusBanner = "WAL-safe backup saved to Documents/Backups"
+            statusBanner = "Backup exported cleanly"
             showShareSheet = true
         } catch {
             statusBanner = "Backup failed: \(error.localizedDescription)"
@@ -805,30 +886,27 @@ private enum KeychainSecretHelper {
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.kairos.signal.ios",
+            kSecAttrService as String: "com.kairos.app.secrets",
             kSecAttrAccount as String: key,
         ]
         SecItemDelete(query as CFDictionary)
         guard !value.isEmpty else { return }
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        SecItemAdd(addQuery as CFDictionary, nil)
+        var insert = query
+        insert[kSecValueData as String] = data
+        SecItemAdd(insert as CFDictionary, nil)
     }
 
     static func read(key: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.kairos.signal.ios",
+            kSecAttrService as String: "com.kairos.app.secrets",
             kSecAttrAccount as String: key,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var out: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data
-        else {
-            return nil
-        }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 }

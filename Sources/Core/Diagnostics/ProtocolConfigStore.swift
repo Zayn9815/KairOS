@@ -26,7 +26,7 @@ public struct ProtocolConfig: Sendable, Codable, Equatable {
     public var enableExperimentalCurrentCandle: Bool
 
     public static let `default` = ProtocolConfig(
-        mirrorHosts: ["qxbroker.com", "market-qx.pro"],
+        mirrorHosts: ["qxbroker.com", "quotex.com", "market-qx.pro"],
         activeMirrorIndex: 0,
         colSymbol: 1,
         colDisplayName: 2,
@@ -73,11 +73,11 @@ public struct ProtocolConfig: Sendable, Codable, Equatable {
     ) {
         self.mirrorHosts = mirrorHosts
         self.activeMirrorIndex = activeMirrorIndex
-        self.colSymbol = colSymbol
-        self.colDisplayName = colDisplayName
-        self.colStandardPayout = colStandardPayout
-        self.colIsOpen = colIsOpen
-        self.colTurboPayout = colTurboPayout
+        self.colSymbol = max(0, colSymbol)
+        self.colDisplayName = max(0, colDisplayName)
+        self.colStandardPayout = max(0, colStandardPayout)
+        self.colIsOpen = max(0, colIsOpen)
+        self.colTurboPayout = max(0, colTurboPayout)
         self.assetAddButtonSelector = assetAddButtonSelector
         self.assetSearchInputSelector = assetSearchInputSelector
         self.verifiedExpirySlots = verifiedExpirySlots.isEmpty ? ExpiryHorizon.baselineVerifiedSlots : verifiedExpirySlots
@@ -277,10 +277,20 @@ public actor ProtocolConfigStore {
         if let cachedConfig {
             return cachedConfig
         }
-        if let json = try await marketDataStore.loadRawProtocolConfigJSON(),
-           let data = json.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(ProtocolConfig.self, from: data)
+        let rawJSON = try await marketDataStore.loadRawProtocolConfigJSON()
+        // Re-check after suspension so a concurrent saveConfig() is never overwritten
+        if let cached = self.cachedConfig {
+            return cached
+        }
+        if let rawJSON,
+           let data = rawJSON.data(using: .utf8),
+           var decoded = try? JSONDecoder().decode(ProtocolConfig.self, from: data)
         {
+            decoded.colSymbol = max(0, decoded.colSymbol)
+            decoded.colDisplayName = max(0, decoded.colDisplayName)
+            decoded.colStandardPayout = max(0, decoded.colStandardPayout)
+            decoded.colIsOpen = max(0, decoded.colIsOpen)
+            decoded.colTurboPayout = max(0, decoded.colTurboPayout)
             self.cachedConfig = decoded
             return decoded
         }
@@ -291,6 +301,11 @@ public actor ProtocolConfigStore {
 
     public func saveConfig(_ config: ProtocolConfig) async throws {
         var sanitized = config
+        sanitized.colSymbol = max(0, sanitized.colSymbol)
+        sanitized.colDisplayName = max(0, sanitized.colDisplayName)
+        sanitized.colStandardPayout = max(0, sanitized.colStandardPayout)
+        sanitized.colIsOpen = max(0, sanitized.colIsOpen)
+        sanitized.colTurboPayout = max(0, sanitized.colTurboPayout)
         if sanitized.verifiedExpirySlots.isEmpty {
             sanitized.verifiedExpirySlots = ExpiryHorizon.baselineVerifiedSlots
         }
@@ -301,13 +316,15 @@ public actor ProtocolConfigStore {
             sanitized.activeMirrorIndex = 0
         }
 
+        // Update cache immediately before awaiting persistence so concurrent readers see latest state
+        self.cachedConfig = sanitized
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(sanitized)
         if let json = String(data: data, encoding: .utf8) {
             try await marketDataStore.saveRawProtocolConfigJSON(json)
         }
-        self.cachedConfig = sanitized
     }
 
     public func resetConfigToDefaults() async throws -> ProtocolConfig {
@@ -400,11 +417,16 @@ public actor ProtocolConfigStore {
         if let checklistCache {
             return checklistCache
         }
+        let raw = try await marketDataStore.getMeta(.day1SpikeChecklistJSON)
+        // Re-check after suspension so concurrent updateDay1Check() mutations are preserved
+        if let cached = self.checklistCache {
+            return cached
+        }
         var result: [Day1SpikeCheckID: Day1SpikeCheckEntry] = [:]
         for check in Day1SpikeCheckID.allCases {
             result[check] = Day1SpikeCheckEntry()
         }
-        if let raw = try await marketDataStore.getMeta(.day1SpikeChecklistJSON),
+        if let raw,
            let data = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([String: Day1SpikeCheckEntry].self, from: data)
         {
@@ -423,15 +445,18 @@ public actor ProtocolConfigStore {
         status: Day1SpikeCheckStatus,
         notes: String
     ) async throws {
-        var checklist = try await loadDay1Checklist()
-        checklist[id] = Day1SpikeCheckEntry(
+        _ = try await loadDay1Checklist()
+        var current = self.checklistCache ?? Dictionary(
+            uniqueKeysWithValues: Day1SpikeCheckID.allCases.map { ($0, Day1SpikeCheckEntry()) }
+        )
+        current[id] = Day1SpikeCheckEntry(
             status: status,
             notes: notes,
             updatedAt: Date().timeIntervalSince1970
         )
-        self.checklistCache = checklist
+        self.checklistCache = current
 
-        let stringKeyed = Dictionary(uniqueKeysWithValues: checklist.map { ($0.key.rawValue, $0.value) })
+        let stringKeyed = Dictionary(uniqueKeysWithValues: current.map { ($0.key.rawValue, $0.value) })
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(stringKeyed)
@@ -440,8 +465,24 @@ public actor ProtocolConfigStore {
         }
     }
 
+    private static func redactSensitiveCredentials(_ input: String) -> String {
+        let patterns: [(String, String)] = [
+            ("(\"(?:session|ssid|token|cookie|authorization)\"\\s*:\\s*\")[^\"]*(\")", "$1[REDACTED]$2"),
+            ("((?:session|ssid|token|cookie|authorization)\\s*[=:]\\s*)[^\\s,;\"'}&]+", "$1[REDACTED]"),
+            ("(Bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
+        ]
+        var output = input
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(output.startIndex..<output.endIndex, in: output)
+                output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: replacement)
+            }
+        }
+        return output
+    }
+
     /// Produces a shareable diagnostic summary of ProtocolConfig, Day-1 Spike checklist,
-    /// and the latest captured frames (excluding sensitive credentials).
+    /// and the latest captured frames (strictly redacting sensitive credentials).
     public func exportDiagnosticReport() async throws -> String {
         let config = try await loadConfig()
         let checklist = try await loadDay1Checklist()
@@ -459,16 +500,16 @@ public actor ProtocolConfigStore {
         lines.append("--- Day-1 Checklist (a)-(g) ---")
         for check in Day1SpikeCheckID.allCases {
             let entry = checklist[check] ?? Day1SpikeCheckEntry()
-            let noteText = entry.notes.isEmpty ? "(no notes)" : entry.notes
+            let noteText = entry.notes.isEmpty ? "(no notes)" : Self.redactSensitiveCredentials(entry.notes)
             lines.append("[\(entry.status.rawValue.uppercased())] \(check.title): \(noteText)")
         }
         lines.append("")
         lines.append("--- Latest 50 Captured Frames ---")
         for frame in frames.prefix(50) {
-            let snippet = frame.payloadPreview
+            let rawSnippet = frame.payloadPreview
                 .replacingOccurrences(of: "\n", with: " ")
-                .prefix(240)
-            lines.append("[\(frame.kind.rawValue)] tag=\(frame.eventTag) bytes=\(frame.byteLength) :: \(snippet)")
+            let redacted = Self.redactSensitiveCredentials(rawSnippet).prefix(240)
+            lines.append("[\(frame.kind.rawValue)] tag=\(frame.eventTag) bytes=\(frame.byteLength) :: \(redacted)")
         }
         return lines.joined(separator: "\n")
     }

@@ -24,14 +24,20 @@ public enum RegimeClassifier {
     public static func classify(
         candles: [ClosedCandle],
         timeframe: Timeframe,
-        marketKind: MarketKind
+        marketKind: MarketKind,
+        fastStartMinBars: Int = 35
     ) -> RegimeSnapshot {
+        let minBars = max(10, min(35, fastStartMinBars))
         let ewma = VectorIndicators.ewmaVolatilityAndPinRisk(candles: candles, timeframe: timeframe)
         let lastTime = candles.last?.openTime ?? Date().timeIntervalSince1970
         let session = classifySession(utcEpoch: lastTime)
 
-        guard candles.count >= 25 else {
+        // Tier 0 Cold: below active warmup threshold (preserves legacy < 25 pin-risk block when default 35)
+        if candles.count < minBars {
             let lastPrice = candles.last?.close ?? 0.0
+            let coldPinBlocked = (minBars == 35 && candles.count < 25)
+                ? true
+                : (ewma.isDojiClusterBlocked || ewma.sigmaEWMA <= 1e-12)
             return RegimeSnapshot(
                 regime: .chopOrRandomWalk,
                 hurstH2: 0.50,
@@ -40,14 +46,73 @@ public enum RegimeClassifier {
                 chop14: 65.0,
                 ewmaVolatility: ewma.sigmaEWMA,
                 ewmaVolPercentile120: ewma.percentile120,
-                isPinRiskBlocked: true,
+                isPinRiskBlocked: coldPinBlocked,
                 kalmanLevel: lastPrice,
                 kalmanVelocity: 0.0,
                 kalmanInnovationZ: 0.0,
                 ouGamma: nil,
                 ouHalfLifeBars: nil,
                 session: session,
-                regimeWeight: 0.5
+                regimeWeight: 0.50,
+                warmupTier: .cold
+            )
+        }
+
+        // Tier 1 Fast-Start (fastStartMinBars...34 when fastStartMinBars < 35)
+        if candles.count < 35 {
+            let evalWindow = Array(candles.suffix(min(candles.count, 34)))
+            let closes = evalWindow.map(\.close)
+            let contiguousCloses = ContiguousArray(closes)
+
+            let atrPeriod = min(10, max(2, evalWindow.count - 1))
+            let atrSeries = VectorIndicators.wilderATR(candles: evalWindow, period: atrPeriod)
+            let latestATR = atrSeries.last ?? 0.0
+            let isDeadFeed = !latestATR.isFinite || latestATR <= 1e-12
+            let isFastPinBlocked = ewma.isDojiClusterBlocked || isDeadFeed
+
+            let chopPeriod = min(10, max(2, evalWindow.count - 1))
+            let chopFast = dreissChoppiness14(candles: evalWindow, period: chopPeriod)
+            let logKalman = QuantMathEngine.runJosephLogKalman(closes: contiguousCloses, timeframe: timeframe)
+            let kalmanSeries = runCausalKalman2State(closes: closes)
+            let latestKalman = kalmanSeries.last ?? KalmanOutput(level: closes.last ?? 0.0, velocity: 0.0, innovationZ: 0.0)
+
+            let ema5 = VectorIndicators.ema(values: closes, period: 5).last ?? (closes.last ?? 0.0)
+            let ema9 = VectorIndicators.ema(values: closes, period: 9).last ?? (closes.last ?? 0.0)
+            let ema14 = VectorIndicators.ema(values: closes, period: 14).last ?? (closes.last ?? 0.0)
+            let bullStack = ema5 > ema9 && ema9 > ema14
+            let bearStack = ema5 < ema9 && ema9 < ema14
+            let zLowFast = QuantMathEngine.computeZLow(closes: contiguousCloses, period: min(14, contiguousCloses.count))
+
+            let fastRegime: MarketRegime
+            if isFastPinBlocked || chopFast > 61.8 {
+                fastRegime = .chopOrRandomWalk
+            } else if ((bullStack && logKalman.velocityZ >= 0.70) || (bearStack && logKalman.velocityZ <= -0.70)) && chopFast < 52.0 {
+                fastRegime = .trending
+            } else if chopFast <= 61.8 && (abs(zLowFast) >= 1.45 || abs(logKalman.innovationZ) >= 1.25 || (!bullStack && !bearStack && chopFast >= 42.0)) {
+                fastRegime = .meanReverting
+            } else if abs(logKalman.velocityZ) >= 1.15 && chopFast < 55.0 {
+                fastRegime = .trending
+            } else {
+                fastRegime = .chopOrRandomWalk
+            }
+
+            return RegimeSnapshot(
+                regime: fastRegime,
+                hurstH2: 0.50,
+                varianceRatio4: 1.0,
+                zStar4: 0.0,
+                chop14: chopFast,
+                ewmaVolatility: ewma.sigmaEWMA,
+                ewmaVolPercentile120: ewma.percentile120,
+                isPinRiskBlocked: isFastPinBlocked,
+                kalmanLevel: latestKalman.level,
+                kalmanVelocity: latestKalman.velocity,
+                kalmanInnovationZ: logKalman.innovationZ,
+                ouGamma: nil,
+                ouHalfLifeBars: nil,
+                session: session,
+                regimeWeight: 0.60,
+                warmupTier: .fastStart
             )
         }
 
@@ -76,11 +141,12 @@ public enum RegimeClassifier {
         let zThreshold = (marketKind == .live) ? 1.65 : 1.50
         let regime: MarketRegime
         let isWarmupPhase = candles.count >= 35 && !dfa.isWarmedUp
+        let tier: WarmupTier = isWarmupPhase ? .standard : .fullQuant
 
-        if candles.count < 35 || volRegime.isVolatilityKillSwitch {
+        if volRegime.isVolatilityKillSwitch {
             regime = .chopOrRandomWalk
         } else if isWarmupPhase {
-            // 35 <= N <= 64: bypass DFA Hurst [0.45, 0.55] Random-Walk veto;
+            // Tier 2 Standard (35 <= N <= 64): bypass DFA Hurst [0.45, 0.55] Random-Walk veto;
             // classify causally via Z*(2)/Z*(4) + CHOP(14) + OU with 0.75 warmup weight.
             let strongTrendZ = (vrSummary.zStar2 > zThreshold || zStar4 > zThreshold)
             let strongMeanRevZ = (vrSummary.zStar2 < -zThreshold || zStar4 < -zThreshold)
@@ -96,7 +162,7 @@ public enum RegimeClassifier {
                 regime = .chopOrRandomWalk
             }
         } else {
-            // Full DFA-1 warmed-up classification (N >= 65)
+            // Tier 3 Full Quant DFA-1 warmed-up classification (N >= 65)
             if chop14 > 61.8 || (dfa.hurst >= 0.45 && dfa.hurst <= 0.55) {
                 regime = .chopOrRandomWalk
             } else if dfa.hurst > 0.55 && (zStar4 > zThreshold || vrSummary.zStar2 > zThreshold) && chop14 < 50.0 {
@@ -142,7 +208,8 @@ public enum RegimeClassifier {
             ouGamma: ou.gamma ?? logOU.beta,
             ouHalfLifeBars: effectiveOUHalfLife,
             session: session,
-            regimeWeight: regimeWeight
+            regimeWeight: regimeWeight,
+            warmupTier: tier
         )
     }
 

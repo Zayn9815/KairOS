@@ -42,10 +42,8 @@ public struct SigningCountdownSnapshot: Sendable, Equatable {
 
 /// Manages the 7-day SideStore / LiveContainer signing countdown persisted in
 /// `market_candles.sqlite` (`app_meta`) and schedules Day 5 (48h left) and
-/// Day 6 (24h left) local notifications via `UNUserNotificationCenter`.
-///
-/// Note: Local notifications inside LiveContainer require enabling LiveContainer's
-/// "Fix Local Notifications" switch for Kairos.
+/// Day 6 (24h left) local notifications via `UNUserNotificationCenter` ONLY when
+/// running outside LiveContainer inside a valid `.app` bundle.
 @MainActor
 @Observable
 public final class SigningReminderScheduler {
@@ -57,15 +55,33 @@ public final class SigningReminderScheduler {
     public private(set) var snapshot: SigningCountdownSnapshot
     public private(set) var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
     public private(set) var lastScheduleError: String?
+    public private(set) var isUsingInAppReminderFallback: Bool = false
+    public private(set) var inAppReminderStatusMessage: String?
 
     public init(marketDataStore: MarketDataStore) {
         self.marketDataStore = marketDataStore
         let now = Date()
         self.snapshot = SigningCountdownSnapshot.compute(installedAt: now, lastRefreshedAt: now, now: now)
+        if !Self.canUseSystemNotificationCenter() {
+            self.isUsingInAppReminderFallback = true
+            self.inAppReminderStatusMessage = "In-app signing reminders active (LiveContainer mode)"
+        }
+    }
+
+    /// Guards every `UNUserNotificationCenter.current()` access so unsigned LiveContainer /
+    /// xctest host runs never crash trying to access system notification proxies.
+    public static func canUseSystemNotificationCenter() -> Bool {
+        guard NSClassFromString("UNUserNotificationCenter") != nil else { return false }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return false }
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return false }
+        if ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil { return false }
+        if Bundle.main.bundlePath.contains("/LiveContainer/") { return false }
+        if NSHomeDirectory().contains("/LiveContainer/") { return false }
+        return true
     }
 
     /// Loads or initializes persisted install/refresh timestamps from `market_candles.sqlite`
-    /// and ensures Day 5 & Day 6 notifications are scheduled when authorized.
+    /// and ensures Day 5 & Day 6 notifications are scheduled when authorized and supported.
     public func bootstrap() async {
         let now = Date()
         do {
@@ -97,6 +113,13 @@ public final class SigningReminderScheduler {
                 now: now
             )
 
+            guard Self.canUseSystemNotificationCenter() else {
+                self.isUsingInAppReminderFallback = true
+                self.inAppReminderStatusMessage = "In-app signing reminders active (LiveContainer mode)"
+                return
+            }
+
+            self.isUsingInAppReminderFallback = false
             await refreshNotificationAuthorizationStatus()
             if notificationAuthStatus == .authorized || notificationAuthStatus == .provisional {
                 await scheduleDay5AndDay6Reminders(refreshedAt: refreshedDate)
@@ -116,7 +139,7 @@ public final class SigningReminderScheduler {
     }
 
     /// Records a user-confirmed SideStore/LiveContainer signing refresh today and
-    /// reschedules the Day 5 (48h left) and Day 6 (24h left) local notifications.
+    /// reschedules the Day 5 (48h left) and Day 6 (24h left) local notifications when supported.
     public func markRefreshedToday() async {
         let now = Date()
         do {
@@ -129,9 +152,15 @@ public final class SigningReminderScheduler {
                 lastRefreshedAt: now,
                 now: now
             )
-            let granted = await requestNotificationPermissionIfNeeded()
-            if granted {
-                await scheduleDay5AndDay6Reminders(refreshedAt: now)
+            if Self.canUseSystemNotificationCenter() {
+                self.isUsingInAppReminderFallback = false
+                let granted = await requestNotificationPermissionIfNeeded()
+                if granted {
+                    await scheduleDay5AndDay6Reminders(refreshedAt: now)
+                }
+            } else {
+                self.isUsingInAppReminderFallback = true
+                self.inAppReminderStatusMessage = "Refresh saved — in-app 7-day countdown active"
             }
             self.lastScheduleError = nil
         } catch {
@@ -140,6 +169,11 @@ public final class SigningReminderScheduler {
     }
 
     public func requestNotificationPermissionIfNeeded() async -> Bool {
+        guard Self.canUseSystemNotificationCenter() else {
+            self.isUsingInAppReminderFallback = true
+            self.inAppReminderStatusMessage = "In-app signing reminders active (LiveContainer mode)"
+            return false
+        }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         self.notificationAuthStatus = settings.authorizationStatus
@@ -164,11 +198,20 @@ public final class SigningReminderScheduler {
     }
 
     public func refreshNotificationAuthorizationStatus() async {
+        guard Self.canUseSystemNotificationCenter() else {
+            self.isUsingInAppReminderFallback = true
+            self.notificationAuthStatus = .notDetermined
+            return
+        }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         self.notificationAuthStatus = settings.authorizationStatus
     }
 
     private func scheduleDay5AndDay6Reminders(refreshedAt: Date) async {
+        guard Self.canUseSystemNotificationCenter() else {
+            self.isUsingInAppReminderFallback = true
+            return
+        }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [
             Self.day5NotificationID,
@@ -184,7 +227,7 @@ public final class SigningReminderScheduler {
                 Self.day5NotificationID,
                 day5FireDate,
                 "Kairos Signing Expires in 48 Hours",
-                "Refresh Kairos in SideStore / LiveContainer within 2 days to keep your local SQLite data uninterrupted."
+                "Refresh Kairos in SideStore / LiveContainer within 2 days to keep your local data uninterrupted."
             ),
             (
                 Self.day6NotificationID,
