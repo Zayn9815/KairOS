@@ -372,21 +372,21 @@ final class ScanSelectionAndTimeframeTests: XCTestCase {
         XCTAssertEqual(optimal, .optimal)
         XCTAssertFalse(optimal.isTerminal)
 
-        // Zone 2: Marginal (small adverse chase)
-        let marginal = await tracker.evaluate(signal: signal, currentPrice: refPrice + 0.30 * atr, serverNow: baseEpoch + 10)
+        // Zone 2: Marginal (small chase within (0.20, 0.28] ATR after 0.05 ATR hysteresis)
+        let marginal = await tracker.evaluate(signal: signal, currentPrice: refPrice + 0.24 * atr, serverNow: baseEpoch + 10)
         if case .marginal = marginal {} else {
             XCTFail("Expected .marginal for mild adverse move, got \(marginal)")
         }
 
-        // Zone 3: Do Not Chase (large adverse chase in direction of CALL)
+        // Zone 3: Do Not Chase (large chase in direction of CALL > 0.28 ATR)
         let doNotChase = await tracker.evaluate(signal: signal, currentPrice: refPrice + 0.85 * atr, serverNow: baseEpoch + 15)
         XCTAssertEqual(doNotChase, .doNotChase)
 
-        // Zone 4: Deep Pullback Caution (deep move against CALL, not yet invalidating)
-        let pullback = await tracker.evaluate(signal: signal, currentPrice: refPrice - 0.70 * atr, serverNow: baseEpoch + 20)
+        // Zone 4: Deep Pullback Caution (deep move against CALL in [-0.60, -0.45) ATR, not yet invalidating)
+        let pullback = await tracker.evaluate(signal: signal, currentPrice: refPrice - 0.52 * atr, serverNow: baseEpoch + 20)
         XCTAssertEqual(pullback, .deepPullbackCaution)
 
-        // Zone 5: Permanent Invalidated Latch (extreme breach against CALL >= 1.2 * ATR)
+        // Zone 5: Permanent Invalidated Latch (extreme breach against CALL < -0.60 * ATR)
         let invalidated = await tracker.evaluate(signal: signal, currentPrice: refPrice - 1.50 * atr, serverNow: baseEpoch + 25)
         XCTAssertEqual(invalidated, .invalidated)
         XCTAssertTrue(invalidated.isTerminal)
@@ -395,7 +395,7 @@ final class ScanSelectionAndTimeframeTests: XCTestCase {
         let afterBounce = await tracker.evaluate(signal: signal, currentPrice: refPrice, serverNow: baseEpoch + 30)
         XCTAssertEqual(afterBounce, .invalidated)
 
-        // Separate key verifies cutoff / expiry terminal transitions
+        // Separate key verifies cutoff terminal transition on .time mode (remainingSec <= 30s)
         let keyCutoff = SignalKey(
             symbol: "EURUSD",
             marketKind: .live,
@@ -433,9 +433,9 @@ final class ScanSelectionAndTimeframeTests: XCTestCase {
             sampleCount: 40,
             regime: .meanReverting
         )
-        let expired = await tracker.evaluate(signal: signalCutoff, currentPrice: refPrice, serverNow: baseEpoch + 62)
-        XCTAssertEqual(expired, .expiredWaitNext)
-        XCTAssertTrue(expired.isTerminal)
+        let cutoff = await tracker.evaluate(signal: signalCutoff, currentPrice: refPrice, serverNow: baseEpoch + 62)
+        XCTAssertEqual(cutoff, .cutoffLocked)
+        XCTAssertTrue(cutoff.isTerminal)
     }
 
     func testThermalPolicyAllowAnimationsAndThemeInvariants() {

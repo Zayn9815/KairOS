@@ -158,9 +158,9 @@ final class ClockAndExpiryTests: XCTestCase {
     }
 
     func testFeedQualityGate200msUltraShortAnd450msStandardLatencyVetoes() {
-        // Ultra-short 5s/30s: > 200ms latency MUST be vetoed
-        let ultraShortFail = QuantMathEngine.evaluateFeedQualityGate(
-            timeframe: .s30,
+        // Ultra-short 5s: > 200ms latency MUST be vetoed
+        let ultraShort5sFail = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .s5,
             feedLatencyMs: 240.0,
             dispatchLatencyMs: 12.0,
             tickJitterCV15s: 0.25,
@@ -169,10 +169,36 @@ final class ClockAndExpiryTests: XCTestCase {
             tickCount15s: 30,
             tickCount30s: 60
         )
-        XCTAssertFalse(ultraShortFail.passed)
+        XCTAssertFalse(ultraShort5sFail.passed)
+
+        // Ultra-short 5s: clean 80ms latency & healthy tick density passes
+        let ultraShort5sPass = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .s5,
+            feedLatencyMs: 80.0,
+            dispatchLatencyMs: 8.0,
+            tickJitterCV15s: 0.20,
+            tickJitterCV30s: 0.20,
+            tickCount5s: 14,
+            tickCount15s: 36,
+            tickCount30s: 70
+        )
+        XCTAssertTrue(ultraShort5sPass.passed)
+
+        // Ultra-short 30s: > 450ms latency MUST be vetoed
+        let ultraShort30sFail = QuantMathEngine.evaluateFeedQualityGate(
+            timeframe: .s30,
+            feedLatencyMs: 520.0,
+            dispatchLatencyMs: 15.0,
+            tickJitterCV15s: 0.30,
+            tickJitterCV30s: 0.30,
+            tickCount5s: 10,
+            tickCount15s: 25,
+            tickCount30s: 50
+        )
+        XCTAssertFalse(ultraShort30sFail.passed)
 
         // Ultra-short 30s: clean 80ms latency & healthy tick density passes
-        let ultraShortPass = QuantMathEngine.evaluateFeedQualityGate(
+        let ultraShort30sPass = QuantMathEngine.evaluateFeedQualityGate(
             timeframe: .s30,
             feedLatencyMs: 80.0,
             dispatchLatencyMs: 8.0,
@@ -182,12 +208,12 @@ final class ClockAndExpiryTests: XCTestCase {
             tickCount15s: 36,
             tickCount30s: 70
         )
-        XCTAssertTrue(ultraShortPass.passed)
+        XCTAssertTrue(ultraShort30sPass.passed)
 
-        // Standard 1m: > 450ms latency MUST be vetoed
+        // Standard 1m: > 1500ms latency MUST be vetoed
         let standardFail = QuantMathEngine.evaluateFeedQualityGate(
             timeframe: .m1,
-            feedLatencyMs: 520.0,
+            feedLatencyMs: 1600.0,
             dispatchLatencyMs: 15.0,
             tickJitterCV15s: 0.30,
             tickJitterCV30s: 0.30,
