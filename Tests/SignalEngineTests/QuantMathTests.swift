@@ -214,7 +214,7 @@ final class QuantMathTests: XCTestCase {
             recentTicks: [],
             requestedExpiry: .s60,
             serverNow: baseEpoch + Double(140 * 60),
-            liveNewsShockVeto: false,
+            liveNewsShockVeto: nil,
             crowdTrapReading: nil
         )
         XCTAssertNil(flatEval.direction)
@@ -232,7 +232,7 @@ final class QuantMathTests: XCTestCase {
             recentTicks: [],
             requestedExpiry: .s60,
             serverNow: baseEpoch + Double(140 * 60),
-            liveNewsShockVeto: true,
+            liveNewsShockVeto: "High-Impact USD CPI",
             crowdTrapReading: nil
         )
         XCTAssertNil(shockEval.direction)
@@ -248,7 +248,7 @@ final class QuantMathTests: XCTestCase {
             recentTicks: [],
             requestedExpiry: .s30,
             serverNow: baseEpoch + Double(140 * 60),
-            liveNewsShockVeto: false,
+            liveNewsShockVeto: nil,
             crowdTrapReading: nil
         )
         XCTAssertNil(spotNoTicks.direction)
@@ -257,9 +257,9 @@ final class QuantMathTests: XCTestCase {
         // 4. QuantMathEngine snapshot determinism & finite outputs
         let snap1 = QuantMathEngine.evaluateSnapshot(candles: trendBars, timeframe: .m1)
         let snap2 = QuantMathEngine.evaluateSnapshot(candles: trendBars, timeframe: .m1)
-        XCTAssertEqual(snap1.atr14, snap2.atr14, accuracy: 1e-12)
-        XCTAssertTrue(snap1.atr14.isFinite)
-        XCTAssertGreaterThan(snap1.atr14, 0.0)
+        XCTAssertEqual(snap1.volatility.sigmaEWMA, snap2.volatility.sigmaEWMA, accuracy: 1e-12)
+        XCTAssertTrue(snap1.volatility.sigmaEWMA.isFinite)
+        XCTAssertGreaterThan(snap1.volatility.sigmaEWMA, 0.0)
     }
 
     // MARK: - Helper
