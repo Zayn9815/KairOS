@@ -32,12 +32,9 @@ public enum RegimeClassifier {
         let lastTime = candles.last?.openTime ?? Date().timeIntervalSince1970
         let session = classifySession(utcEpoch: lastTime)
 
-        // Tier 0 Cold: below active warmup threshold (preserves legacy < 25 pin-risk block when default 35)
+        // Tier 0 Cold: below active warmup threshold — fail-closed pin-risk block
         if candles.count < minBars {
             let lastPrice = candles.last?.close ?? 0.0
-            let coldPinBlocked = (minBars == 35 && candles.count < 25)
-                ? true
-                : (ewma.isDojiClusterBlocked || ewma.sigmaEWMA <= 1e-12)
             return RegimeSnapshot(
                 regime: .chopOrRandomWalk,
                 hurstH2: 0.50,
@@ -46,7 +43,7 @@ public enum RegimeClassifier {
                 chop14: 65.0,
                 ewmaVolatility: ewma.sigmaEWMA,
                 ewmaVolPercentile120: ewma.percentile120,
-                isPinRiskBlocked: coldPinBlocked,
+                isPinRiskBlocked: true,
                 kalmanLevel: lastPrice,
                 kalmanVelocity: 0.0,
                 kalmanInnovationZ: 0.0,

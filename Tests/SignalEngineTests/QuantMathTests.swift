@@ -449,36 +449,42 @@ final class QuantMathTests: XCTestCase {
 
     func testS1MeanReversionSweepAndReclaimTrigger() {
         let baseEpoch: TimeInterval = 1_750_000_000
+        let closesPattern: [Double] = [
+            1.1000, 1.1004, 1.1008, 1.1011, 1.1008, 1.1004,
+            1.1000, 1.0996, 1.0993, 1.0996, 1.1000, 1.1004,
+            1.1008, 1.1011, 1.1008, 1.1004, 1.1000, 1.0996,
+            1.0993, 1.0997, 1.1002, 1.1007, 1.1000, 1.1001,
+        ]
         var bars: [ClosedCandle] = []
-        // 39 clean oscillating mean-reverting candles around 1.1000 so BB(20, 2.0) is well-defined
-        for i in 0..<39 {
-            let wave = sin(Double(i) * 0.9) * 0.0005
-            let open = 1.1000 + wave
-            let close = 1.1000 - wave * 0.5
-            bars.append(
-                ClosedCandle(
-                    symbol: "EURUSD",
-                    timeframe: .m1,
-                    openTime: baseEpoch + Double(i * 60),
-                    open: open,
-                    high: max(open, close) + 0.00035,
-                    low: min(open, close) - 0.00035,
-                    close: close
+        for (i, c) in closesPattern.enumerated() {
+            let o = i > 0 ? closesPattern[i - 1] : c - 0.0002
+            if i == closesPattern.count - 1 {
+                // Final bar: sweeps below lower BB (low = 1.0989 => zLow ~ -2.41 <= -2.0) and reclaims bullishly inside BB (close = 1.1001 > bb.lower)
+                bars.append(
+                    ClosedCandle(
+                        symbol: "EURUSD",
+                        timeframe: .m1,
+                        openTime: baseEpoch + Double(i * 60),
+                        open: 1.0997,
+                        high: 1.1002,
+                        low: 1.0989,
+                        close: 1.1001
+                    )
                 )
-            )
+            } else {
+                bars.append(
+                    ClosedCandle(
+                        symbol: "EURUSD",
+                        timeframe: .m1,
+                        openTime: baseEpoch + Double(i * 60),
+                        open: o,
+                        high: max(o, c) + 0.0002,
+                        low: min(o, c) - 0.0002,
+                        close: c
+                    )
+                )
+            }
         }
-        // Final bar: sweeps deeply below lower BB (low = 1.0972 => zLow <= -2.0), then reclaims bullishly inside BB (close = 1.1002 > bb.lower)
-        bars.append(
-            ClosedCandle(
-                symbol: "EURUSD",
-                timeframe: .m1,
-                openTime: baseEpoch + Double(39 * 60),
-                open: 1.0996,
-                high: 1.1004,
-                low: 1.0972,
-                close: 1.1002
-            )
-        )
 
         let eval = OrthogonalConfluenceEngine.evaluate(
             symbol: "EURUSD",
@@ -488,12 +494,13 @@ final class QuantMathTests: XCTestCase {
             htfCandlesByTimeframe: [:],
             recentTicks: [],
             requestedExpiry: .s60,
-            serverNow: baseEpoch + Double(40 * 60),
+            serverNow: baseEpoch + Double(bars.count * 60),
             liveNewsShockVeto: nil,
             crowdTrapReading: nil,
             fastStartMinBars: 15
         )
 
+        XCTAssertEqual(eval.featureSnapshot.regime.regime, .meanReverting)
         let s1Item = eval.allItems.first(where: { $0.family == .quantVolatility && $0.direction == .call })
         XCTAssertNotNil(s1Item, "Expected S1 sweep-and-reclaim CALL confirmation when bar low sweeps <= -2.0 std and closes back inside BB")
     }
